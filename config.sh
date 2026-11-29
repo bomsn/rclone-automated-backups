@@ -15,13 +15,14 @@
 # New installations keep executable jobs and inventory outside website roots.
 # An existing inventory beside this trusted installation remains supported.
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-if [ "$(id -u)" != 0 ]; then
-    echo 'Run this server-management tool with sudo bash config.sh.' >&2
-    exit 1
-fi
 source "$SCRIPT_DIR/lib/locking.sh"
+source "$SCRIPT_DIR/lib/privilege.sh"
+# With sudo the tool manages server-wide state under /var/lib. Without root it
+# runs in user mode: everything belongs to the invoking account ( see the readme ).
 if [ -n "${RCLONE_BACKUP_STATE_DIR:-}" ]; then
     STATE_DIR="$RCLONE_BACKUP_STATE_DIR"
+elif is_user_mode; then
+    STATE_DIR=$(user_state_directory)
 elif [ -f "$SCRIPT_DIR/definitions" ]; then
     STATE_DIR="$SCRIPT_DIR"
 else
@@ -39,6 +40,9 @@ CRON_FILE="/etc/cron.d/rclone-automated-backups"
 # Shared lock file: every generated backup script grabs this lock so that, no
 # matter how many cron entries fire at once, backups run strictly one-at-a-time.
 LOCK_FILE="/tmp/rclone-automated-backups.lock"
+# Locks guarding the schedule and the inventory against concurrent writers.
+CRON_WRITE_LOCK_FILE="/tmp/rclone-automated-backups-cron-write.lock"
+DEFINITIONS_LOCK_FILE="/tmp/rclone-automated-backups-definitions.lock"
 # Back-compat constants. The tool was originally called
 # "rclone-automated-backups-for-wordpress" and stored its cron entries and lock
 # file under "-by-alikhallad" paths. After the rename to "rclone-automated-backups"
@@ -48,6 +52,16 @@ LOCK_FILE="/tmp/rclone-automated-backups.lock"
 # every file in /etc/cron.d/ so leaving the legacy file in place is harmless.
 COMPAT_CRON_FILE="/etc/cron.d/rclone-automated-backups-by-alikhallad"
 COMPAT_LOCK_FILE="/tmp/rclone-automated-backups-by-alikhallad.lock"
+# A user-mode job cannot trust lock files in the shared /tmp ( another account
+# could create them first ), and has no legacy jobs to share them with. Its
+# locks live in its own state directory.
+if is_user_mode; then
+  prepare_operator_directory "$TMP_DIR" || exit 1
+  LOCK_FILE="$STATE_DIR/backup.lock"
+  COMPAT_LOCK_FILE="$STATE_DIR/backup-compat.lock"
+  CRON_WRITE_LOCK_FILE="$STATE_DIR/cron-write.lock"
+  DEFINITIONS_LOCK_FILE="$STATE_DIR/definitions.lock"
+fi
 # How long ( seconds ) a queued backup waits for the shared lock before giving
 # up for this cycle. 18h is long enough for a full nightly queue to drain.
 LOCK_TIMEOUT=64800
@@ -71,6 +85,8 @@ source "$SCRIPT_DIR/lib/ui.sh"
 source "$SCRIPT_DIR/lib/definitions.sh"
 source "$SCRIPT_DIR/lib/domains.sh"
 source "$SCRIPT_DIR/lib/rclone.sh"
+source "$SCRIPT_DIR/lib/schedule.sh"
+source "$SCRIPT_DIR/lib/wp-config.sh"
 source "$SCRIPT_DIR/lib/backup-create.sh"
 source "$SCRIPT_DIR/lib/restore.sh"
 source "$SCRIPT_DIR/lib/backup-manage.sh"
@@ -173,7 +189,7 @@ if [ -f "$DEFINITIONS_FILE" ]; then
 
 else
   # If the file is missing, create it
-  sudo touch "$DEFINITIONS_FILE"
+  priv touch "$DEFINITIONS_FILE"
   # Regenerate the file content and load it again
   update_definitions
   source "$DEFINITIONS_FILE"
@@ -183,8 +199,15 @@ fi
 ############################## AUTOMATED CHECKS TO VERIFY SYSTEM SETUP #############################
 ####################################################################################################
 
-# Check if the user has sudo privileges
-if sudo -n true 2>/dev/null; then
+# Check if the user has sudo privileges. Without root, the tool runs in user
+# mode instead; check up front what this account can do, so a backup is never
+# set up on something that cannot work.
+if is_user_mode; then
+  if ! user_mode_preflight "$@"; then
+    echo ""
+    exit 1
+  fi
+elif sudo -n true 2>/dev/null; then
   [ $# -eq 0 ] && echo -e "${GREEN}1. Current user has sudo privileges.${RESET}"
 else
   echo -e "${RED}1. Current user does not have sudo privileges. This script is only available for sudo users.${RESET}"
@@ -192,9 +215,14 @@ else
   exit 1
 fi
 
-# Check if wp cli is available
+# Check if wp cli is available. In user mode it is optional: the wp-config.php
+# and mysqldump drivers and files backups do not use it.
+WP_CLI_AVAILABLE=true
 if resolve_wp_cli_runtime; then
   [ $# -eq 0 ] && echo -e "${GREEN}2. wp cli is available.${RESET}"
+elif is_user_mode; then
+  WP_CLI_AVAILABLE=false
+  [ $# -eq 0 ] && echo -e "${YELLOW}2. wp cli was not found; use the wp-config.php or mysqldump database driver.${RESET}"
 elif [ -f "/usr/local/bin/wp" ]; then
   echo -e "${YELLOW}2. wp cli found in /usr/local/bin/wp. To make it available system-wide:${RESET}"
   echo -e "${YELLOW}Run: ${RESET}${BOLD}${YELLOW}sudo ln -s /usr/local/bin/wp /usr/bin/wp${RESET}"
@@ -213,14 +241,20 @@ fi
 # on modern releases ( it is purely diagnostic ), and exercises the same
 # PHP-resolution path a real backup would use. `cli version --allow-root` is
 # kept as a fallback for older / stricter wp-cli builds.
-if ! ${WP_PHP_BIN:+"$WP_PHP_BIN"} "$WP_CLI_PATH" --info &>/dev/null; then
-  echo -e "${RED}2b. wp-cli could not run - no usable PHP CLI binary was found.${RESET}"
-  echo -e "${RED}    Install php-cli, or make sure /opt/plesk/php/*/bin/php ( Plesk )${RESET}"
-  echo -e "${RED}    or /opt/cpanel/ea-php*/root/usr/bin/php ( cPanel ) exists.${RESET}"
-  echo ""
-  exit 1
+if [ "$WP_CLI_AVAILABLE" == true ] && ! ${WP_PHP_BIN:+"$WP_PHP_BIN"} "$WP_CLI_PATH" --info &>/dev/null; then
+  if is_user_mode; then
+    WP_CLI_AVAILABLE=false
+    [ $# -eq 0 ] && echo -e "${YELLOW}2b. wp-cli could not run with the available PHP; use the wp-config.php or mysqldump database driver.${RESET}"
+  else
+    echo -e "${RED}2b. wp-cli could not run - no usable PHP CLI binary was found.${RESET}"
+    echo -e "${RED}    Install php-cli, or make sure /opt/plesk/php/*/bin/php ( Plesk )${RESET}"
+    echo -e "${RED}    or /opt/cpanel/ea-php*/root/usr/bin/php ( cPanel ) exists.${RESET}"
+    echo ""
+    exit 1
+  fi
+elif [ "$WP_CLI_AVAILABLE" == true ]; then
+  [ $# -eq 0 ] && echo -e "${GREEN}2b. wp-cli runs ( $(wp_cli_display) ).${RESET}"
 fi
-[ $# -eq 0 ] && echo -e "${GREEN}2b. wp-cli runs ( $(wp_cli_display) ).${RESET}"
 
 # Check if rclone is available
 if command -v rclone &>/dev/null; then
@@ -238,8 +272,12 @@ else
   exit 1
 fi
 
-# Check if restic is available
-if command -v restic &>/dev/null; then
+# Check if restic is available. Incremental backups read every site as its owner
+# into root-private storage, so they are offered only with root.
+if is_user_mode; then
+  [ $# -eq 0 ] && echo -e "${YELLOW}4. Incremental ( restic ) backups need root and are not offered in user mode.${RESET}"
+  RESTIC_AVAILABLE=false
+elif command -v restic &>/dev/null; then
   [ $# -eq 0 ] && echo -e "${GREEN}4. restic is available.${RESET}"
   RESTIC_AVAILABLE=true
 elif [ -f "/usr/local/bin/restic" ]; then

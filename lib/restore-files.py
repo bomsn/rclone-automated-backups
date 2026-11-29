@@ -187,7 +187,12 @@ def main():
     parser.add_argument("--clear", action="store_true")
     parser.add_argument("--preserve", action="append", default=[])
     parser.add_argument("--database-hash")
+    # Permission bits for "write". A non-root restore writes as the operator, not
+    # the site owner, so it passes the file's original mode to keep it readable.
+    parser.add_argument("--mode", type=lambda value: int(value, 8), default=0o600)
     arguments = parser.parse_args()
+    if arguments.mode & ~0o777:
+        raise ValueError("--mode takes permission bits only")
     incoming = sys.stdin.buffer
     spool = None
     # A pipe cannot be rewound for the validate-before-clear pass. Spool it to
@@ -230,7 +235,7 @@ def main():
                             raise ValueError("Not a regular file")
                         shutil.copyfileobj(incoming, sys.stdout.buffer)
                 else:
-                    replace_file(directory, path[-1], sys.stdin.buffer, 0o600)
+                    replace_file(directory, path[-1], sys.stdin.buffer, arguments.mode)
     finally:
         os.close(root)
         if spool is not None:

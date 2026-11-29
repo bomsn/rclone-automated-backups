@@ -31,10 +31,35 @@ run_wp_cli_as() {
         cd "$site_path" || exit 1
         if [ "$(id -u)" -eq "$uid" ]; then
             "${command[@]}" "${arguments[@]}"
+        elif [ "$(id -u)" -ne 0 ]; then
+            # Without root there is no switching to the site owner. Running the
+            # site's PHP as this account would hand the site this account's
+            # access ( often every site on the server ), so it needs the operator's
+            # explicit consent for this one step ( see site_php_consent ).
+            if [ "${ALLOW_SITE_PHP_AS_OPERATOR:-}" = true ]; then
+                "${command[@]}" "${arguments[@]}"
+            else
+                echo "WordPress at '$site_path' belongs to '$wp_user', not '$(id -un)'. Without root this tool does not run that site's PHP as you." >&2
+                exit 1
+            fi
         else
             sudo -u "$wp_user" -- "${command[@]}" "${arguments[@]}"
         fi
     )
+}
+
+# True when WP-CLI for the site at <path> runs as the site's own owner: always
+# with root ( it switches to the owner ), and without root only when the operator
+# is the owner. Callers use it to pick a PHP-free path instead of asking.
+site_php_runs_as_owner() {
+    local site_path uid
+    [ "$(id -u)" -eq 0 ] && return 0
+    site_path=$(realpath -e -- "$1") || return 1
+    uid=$(stat -c %u -- "$site_path") || return 1
+    if [ "$uid" -eq 0 ] && [ -f "$site_path/wp-config.php" ]; then
+        uid=$(stat -c %u -- "$site_path/wp-config.php") || return 1
+    fi
+    [ "$uid" -eq "$(id -u)" ]
 }
 
 # WP-CLI without the site's own code: no plugins, no theme and no must-use plugins (WP-CLI's

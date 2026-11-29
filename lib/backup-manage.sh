@@ -1,7 +1,20 @@
 #!/bin/bash
 source "$(dirname "${BASH_SOURCE[0]}")/metadata.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/schedule.sh"
 
 # Automated backup management: list, enable/disable, delete, restore
+
+# When a user-mode job last completed a run started by its schedule, or "never".
+# This is the evidence that its crontab or panel line really runs.
+last_scheduled_run() {
+    local marker="${STATUS_DIR:-$(dirname -- "$(operator_path "$LOG_FILE")")/status}/$(basename "$1").scheduled"
+    if [ -f "$marker" ]; then
+        date -d "@$(stat -c %Y -- "$marker")" '+%Y-%m-%d %H:%M %Z'
+    else
+        echo "never"
+    fi
+}
 
 # Function to manage local automated backups
 manage_automated_backups() {
@@ -41,13 +54,18 @@ manage_automated_backups() {
         if [ -f "$script_file" ]; then
 
             local script_filename=$(echo "$(basename "$script_file")")
-            # Check if there is a line with our script name in either the current
-            # or the legacy cron file ( back-compat after the repo rename ).
-            local backup_schedule_line=$(grep -hE ".*$script_filename" "$CRON_FILE" "$COMPAT_CRON_FILE" 2>/dev/null | grep -oP '(\S+ ){4}\S+' | head -n1)
+            # Check if there is a line with our script name in the job's schedule:
+            # the current or legacy cron file ( back-compat after the repo rename ),
+            # or the user's crontab in user mode.
+            local script_scheduler=$(job_scheduler "$script_file")
+            local backup_schedule_line=$(schedule_active_expression "$script_file" "$script_scheduler")
 
-            # Check if a valid line was found
+            # Check if a valid line was found. A panel schedule cannot be read, so
+            # it is reported as such; its last scheduled run is the evidence.
             local backup_status="Inactive"
-            if [ -n "$backup_schedule_line" ]; then
+            if [ "$script_scheduler" == "manual" ]; then
+                backup_status="Hosting panel"
+            elif [ -n "$backup_schedule_line" ]; then
                 backup_status="Active"
             fi
 
@@ -75,6 +93,9 @@ manage_automated_backups() {
             # Extract backup_time from the cron_expression
             hour=$(echo "$cron_expression" | awk '{print $2}')
             minute=$(echo "$cron_expression" | awk '{print $1}')
+            # Hourly jobs repeat from a first hour ( "2-23/4" ) or run every hour ( "*" ).
+            hour="${hour%%-*}"
+            [ "$hour" != "*" ] || hour=0
             # Force base-10 interpretation to avoid octal conversion errors with 08 and 09
             backup_time=$(printf "%02d:%02d" "$((10#$hour))" "$((10#$minute))")
 
@@ -216,6 +237,11 @@ manage_automated_backups() {
     echo -e "${BOLD}Remote Location:${RESET} $selected_backup_remote_location"
     echo -e "${BOLD}Rclone Remote:${RESET} $selected_backup_rclone_remote"
     echo -e "${BOLD}Retention Period:${RESET} $selected_backup_retention_period days"
+    local selected_backup_scheduler=$(job_scheduler "$selected_backup_script")
+    if [ "$selected_backup_scheduler" != "root" ]; then
+        echo -e "${BOLD}Schedule Runs From:${RESET} $([ "$selected_backup_scheduler" == "manual" ] && echo "your hosting panel" || echo "your crontab")"
+        echo -e "${BOLD}Last Scheduled Run:${RESET} $(last_scheduled_run "$selected_backup_script")"
+    fi
     echo ""
 
     save_cursor_position
@@ -227,17 +253,21 @@ manage_automated_backups() {
         options=("Enable" "Delete" "View/restore remote backups" "Return to the previous menu")
         if [ "$selected_backup_status" == "Active" ]; then
             options=("Disable" "Delete" "View/restore remote backups" "Return to the previous menu")
+        elif [ "$selected_backup_status" == "Hosting panel" ]; then
+            options=("Show the cron line" "Delete" "View/restore remote backups" "Return to the previous menu")
         fi
 
         PS3="$(echo -e "${BOLD}${BLUE}Type the desired option number to continue: ${RESET}")"
         select choice in "${options[@]}"; do
             case "$choice" in
             "Disable")
-                # Construct the cron pattern and remove the associated cron line from
-                # whichever cron file holds it ( current or legacy ).
-                cron_pattern="^${selected_backup_cron_expression//\*/\\*} .*$(basename "$selected_backup_script")"
-                [ -f "$CRON_FILE" ] && sudo sed -i "/$cron_pattern/d" "$CRON_FILE"
-                [ -f "$COMPAT_CRON_FILE" ] && sudo sed -i "/$cron_pattern/d" "$COMPAT_CRON_FILE"
+                # Remove the associated cron line from wherever the job is scheduled
+                # ( current or legacy cron file, or the user's crontab ).
+                if ! schedule_remove "$selected_backup_cron_expression" "$selected_backup_script" "$selected_backup_scheduler"; then
+                    restore_cursor_position
+                    echo -e "${RED}'$selected_backup_name' could not be disabled; its schedule is unchanged.${RESET}"
+                    break
+                fi
 
                 restore_cursor_position "alt"
                 clear_screen "force"
@@ -246,13 +276,24 @@ manage_automated_backups() {
                 return
                 ;;
             "Enable")
-                echo "$selected_backup_cron_expression root /bin/bash $(operator_path "$selected_backup_script")" >>"$CRON_FILE"
+                # Same writer as creation: quoted path, write lock, duplicate check.
+                if ! schedule_install "$selected_backup_cron_expression" "$selected_backup_script" "$selected_backup_scheduler"; then
+                    restore_cursor_position
+                    echo -e "${RED}'$selected_backup_name' could not be enabled; see the message above.${RESET}"
+                    break
+                fi
 
                 restore_cursor_position "alt"
                 clear_screen "force"
                 echo -e "${BOLD}${GREEN}'$selected_backup_name'${RESET} ${GREEN}has been enabled successfully.${RESET}"
                 manage_automated_backups "$selected_backup_index" # Reload this function with the current backup pre-selected
                 return
+                ;;
+            "Show the cron line")
+                restore_cursor_position
+                print_manual_schedule "$selected_backup_cron_expression" "$selected_backup_script"
+                echo -e "Last scheduled run: $(last_scheduled_run "$selected_backup_script"). Remove the line from your panel to stop this backup."
+                echo ""
                 ;;
             "Delete")
                 echo ""
@@ -270,18 +311,24 @@ manage_automated_backups() {
                 # Confirm with the user before deleting the backup
                 read -p "$(echo -e "${BOLD}${RED}Choose an action (c: Confirm deletion, b: Bail out): ${RESET}")" confirm
                 if [ "${confirm,,}" == "c" ]; then
-                    # Remove the backup script file and its success record for monitoring
-                    sudo rm -f "$selected_backup_script"
-                    sudo rm -f -- "${STATUS_DIR:-$(dirname -- "$(operator_path "$LOG_FILE")")/status}/$(basename "$selected_backup_script").json"
+                    # Unschedule first: a cron line left pointing at a deleted job
+                    # would fail on every run.
+                    if ! schedule_remove "$selected_backup_cron_expression" "$selected_backup_script" "$selected_backup_scheduler"; then
+                        restore_cursor_position
+                        echo -e "${RED}'$selected_backup_name' was not deleted: its schedule could not be removed.${RESET}"
+                        break
+                    fi
 
-                    # Construct the cron pattern and remove the associated cron line from
-                    # whichever cron file holds it ( current or legacy ).
-                    cron_pattern="^${selected_backup_cron_expression//\*/\\*} .*$(basename "$selected_backup_script")"
-                    [ -f "$CRON_FILE" ] && sudo sed -i "/$cron_pattern/d" "$CRON_FILE"
-                    [ -f "$COMPAT_CRON_FILE" ] && sudo sed -i "/$cron_pattern/d" "$COMPAT_CRON_FILE"
+                    # Remove the backup script file and its success record for monitoring
+                    local selected_status_dir="${STATUS_DIR:-$(dirname -- "$(operator_path "$LOG_FILE")")/status}"
+                    priv rm -f "$selected_backup_script"
+                    priv rm -f -- "$selected_status_dir/$(basename "$selected_backup_script").json" "$selected_status_dir/$(basename "$selected_backup_script").scheduled"
 
                     clear_screen "force"
                     echo -e "${BOLD}${GREEN}'$selected_backup_name'${RESET} ${GREEN}has been deleted successfully.${RESET}"
+                    if [ "$selected_backup_scheduler" == "manual" ]; then
+                        echo -e "${YELLOW}Remove its cron job from your hosting panel too ( the line running $(basename "$selected_backup_script") ).${RESET}"
+                    fi
                     update_definitions_state
                     manage_automated_backups
                     return
@@ -353,7 +400,7 @@ manage_automated_backups() {
                             echo -e "${YELLOW}Taking a pre-restore backup ...${RESET}"
                             # Take a backup using backup script with the arg "restore" to indicate this is a pre-restore backup
                             # Abort the restore if the pre-restore backup did not succeed ( protects the live site )
-                            if ! sudo bash "$selected_backup_script" "restore"; then
+                            if ! priv bash "$selected_backup_script" "restore"; then
                                 restore_cursor_position
                                 echo -e "${RED}Pre-restore backup failed. Restore aborted to protect your site.${RESET}"
                                 echo ""
@@ -373,7 +420,7 @@ manage_automated_backups() {
                         # The separate private SQL source must never be replayed
                         # into its original absolute path as a side effect.
                         local restore_work
-                        restore_work=$(mktemp -d /var/tmp/rclone-restore-files.XXXXXXXXXX)
+                        restore_work=$(mktemp -d "$(work_directory)"/rclone-restore-files.XXXXXXXXXX)
                         chmod 700 "$restore_work"
                         if ! RESTIC_PASSWORD="${restic_password}" sudo --preserve-env=RESTIC_PASSWORD restic -r "rclone:${selected_backup_rclone_remote}:${selected_backup_remote_location}" restore "${selected_remote_backup}:${selected_backup_path%/}" --target "$restore_work/tree"; then
                             rm -rf -- "$restore_work"
@@ -399,13 +446,13 @@ manage_automated_backups() {
 
                     # Show backups size and count
                     echo ""
-                    sudo rclone size "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*"
+                    priv rclone size "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*"
 
                     echo ""
                     echo -e "${YELLOW}Pulling remote database backups list...${RESET}"
 
                     # Capture the list of backup files
-                    local backup_list_output=$(sudo rclone ls "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*")
+                    local backup_list_output=$(priv rclone ls "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*")
 
                     # Check if the backup list is empty
                     if [ -z "$backup_list_output" ]; then
@@ -514,7 +561,7 @@ manage_automated_backups() {
                             echo -e "${YELLOW}Taking a pre-restore database backup ...${RESET}"
                             # Take a backup using backup script with the arg "restore" to indicate this is a pre-restore backup
                             # Abort the restore if the pre-restore backup did not succeed ( protects the live database )
-                            if ! sudo bash "$selected_backup_script" "restore"; then
+                            if ! priv bash "$selected_backup_script" "restore"; then
                                 restore_cursor_position
                                 echo -e "${RED}Pre-restore backup failed. Restore aborted to protect your database.${RESET}"
                                 echo ""
@@ -527,10 +574,10 @@ manage_automated_backups() {
                         echo -e "${YELLOW}Restoring ${RESET}${BOLD}${YELLOW}$selected_remote_backup${RESET} ${YELLOW}to${RESET} ${BOLD}${YELLOW}$RESTORE_TARGET_PATH${RESET}"
                         # Pull the compressed database backup from remote
                         local compressed_sql
-                        compressed_sql=$(mktemp /var/tmp/rclone-restore-compressed.XXXXXXXXXX)
-                        RESTORE_SQL_FILE=$(mktemp /var/tmp/rclone-restore-db.XXXXXXXXXX)
+                        compressed_sql=$(mktemp "$(work_directory)"/rclone-restore-compressed.XXXXXXXXXX)
+                        RESTORE_SQL_FILE=$(mktemp "$(work_directory)"/rclone-restore-db.XXXXXXXXXX)
                         chmod 600 "$compressed_sql" "$RESTORE_SQL_FILE"
-                        if ! sudo rclone copyto --progress "${selected_backup_rclone_remote}:${selected_backup_remote_location}${selected_remote_backup}" "$compressed_sql" ||
+                        if ! priv rclone copyto --progress "${selected_backup_rclone_remote}:${selected_backup_remote_location}${selected_remote_backup}" "$compressed_sql" ||
                            ! gzip -dc -- "$compressed_sql" > "$RESTORE_SQL_FILE"; then
                             rm -f -- "$compressed_sql" "$RESTORE_SQL_FILE"
                             RESTORE_SQL_FILE=''
@@ -551,13 +598,13 @@ manage_automated_backups() {
 
                     # Show backups size and count
                     echo ""
-                    sudo rclone size "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*"
+                    priv rclone size "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*"
 
                     echo ""
                     echo -e "${YELLOW}Pulling remote backups list...${RESET}"
 
                     # Capture the list of backup files
-                    local backup_list_output=$(sudo rclone ls "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*")
+                    local backup_list_output=$(priv rclone ls "${selected_backup_rclone_remote}":"${selected_backup_remote_location}" --include "${selected_backup_hash}_*")
 
                     # Check if the backup list is empty
                     if [ -z "$backup_list_output" ]; then
@@ -668,7 +715,7 @@ manage_automated_backups() {
                             echo -e "${YELLOW}Taking a pre-restore backup ...${RESET}"
                             # Take a backup using backup script with the arg "restore" to indicate this is a pre-restore backup
                             # Abort the restore if the pre-restore backup did not succeed ( protects the live site )
-                            if ! sudo bash "$selected_backup_script" "restore"; then
+                            if ! priv bash "$selected_backup_script" "restore"; then
                                 restore_cursor_position
                                 echo -e "${RED}Pre-restore backup failed. Restore aborted to protect your site.${RESET}"
                                 echo ""
@@ -681,9 +728,9 @@ manage_automated_backups() {
                         echo -e "${YELLOW}Restoring ${RESET}${BOLD}${YELLOW}$selected_remote_backup${RESET} ${YELLOW}to${RESET} ${BOLD}${YELLOW}$RESTORE_TARGET_PATH${RESET}"
                         # Pull the backup from remote
                         local restore_archive
-                        restore_archive=$(mktemp /var/tmp/rclone-restore-archive.XXXXXXXXXX)
+                        restore_archive=$(mktemp "$(work_directory)"/rclone-restore-archive.XXXXXXXXXX)
                         chmod 600 "$restore_archive"
-                        sudo rclone copyto --progress "${selected_backup_rclone_remote}:${selected_backup_remote_location}${selected_remote_backup}" "$restore_archive" || return 1
+                        priv rclone copyto --progress "${selected_backup_rclone_remote}:${selected_backup_remote_location}${selected_remote_backup}" "$restore_archive" || return 1
 
                         # Keep the staging site's own wp-config.php ( with its
                         # staging DB credentials ) safe across the file restore.
@@ -719,6 +766,16 @@ manage_automated_backups() {
                 # origin's ( just imported ) to the captured staging URL so the
                 # staged copy never resolves to the live domain.
                 maybe_wp_search_replace || return 1
+
+                # The rewrite commands printed for the site owner must stay on screen.
+                if [ "${RESTORE_PENDING_STEPS:-false}" == true ]; then
+                    echo ""
+                    echo -e "${BOLD}${YELLOW}Files and database restored. Run the commands above before using the copy.${RESET}"
+                    echo ""
+                    read -p "$(echo -e "${BLUE}Press Enter to return to the menu: ${RESET}")" _
+                    manage_automated_backups
+                    return
+                fi
 
                 clear_screen "force"
                 # Show a success message

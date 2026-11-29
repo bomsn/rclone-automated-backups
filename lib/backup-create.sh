@@ -7,6 +7,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/notifications.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/metadata.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/archive.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/remote-probe.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/wp-config.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/wp-runtime.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/schedule.sh"
 
 # Detect cache / junk folders and files that are safe to exclude from a backup.
 # Echoes newline-separated relative paths that actually exist under <site_path>.
@@ -215,11 +219,17 @@ collect_backup_settings() {
     DB_PASS=""
     DB_HOST="localhost"
     if [[ "$BACKUP_TYPE" == "database" || "$BACKUP_TYPE" == "full" ]]; then
+        # Without root, WP-CLI only runs for a site this account owns; for any
+        # other site the wp-config.php driver is the one that works.
+        if is_user_mode && ! site_php_runs_as_owner "$(resolve_domain_path "$BACKUP_DOMAIN")" 2>/dev/null; then
+            echo -e "${YELLOW}This site belongs to another user, so wp-cli would run its PHP as you. Choose the wp-config.php driver: it reads the database login as text and never runs the site's code.${RESET}"
+        fi
         PS3="$(echo -e "${BOLD}${BLUE}Choose database driver: ${RESET}")"
-        select driver in "wp-cli ( reads credentials from wp-config.php )" "mysqldump ( supply credentials manually )"; do
+        select driver in "wp-cli ( reads credentials from wp-config.php )" "mysqldump ( supply credentials manually )" "wp-config.php ( reads credentials as text, no PHP; dumps with mysqldump )"; do
             case "$driver" in
             "wp-cli"*) DB_DRIVER="wpcli"; break ;;
             "mysqldump"*) DB_DRIVER="mysqldump"; break ;;
+            "wp-config.php"*) DB_DRIVER="wpconfig"; break ;;
             *) echo -e "${RED}Invalid option. Please select a valid driver.${RESET}" ;;
             esac
         done
@@ -228,8 +238,13 @@ collect_backup_settings() {
         if [ "$DB_DRIVER" == "mysqldump" ]; then
             echo ""
             echo -e "${YELLOW}mysqldump credentials are stored in plain text inside the${RESET}"
-            echo -e "${YELLOW}generated backup script ( file is chmod 700, root-readable${RESET}"
-            echo -e "${YELLOW}only ). At backup time they are passed via --defaults-extra-file${RESET}"
+            if is_user_mode; then
+                echo -e "${YELLOW}generated backup script ( file is chmod 700, readable only by${RESET}"
+                echo -e "${YELLOW}you ). At backup time they are passed via --defaults-extra-file${RESET}"
+            else
+                echo -e "${YELLOW}generated backup script ( file is chmod 700, root-readable${RESET}"
+                echo -e "${YELLOW}only ). At backup time they are passed via --defaults-extra-file${RESET}"
+            fi
             echo -e "${YELLOW}so they never appear in ps / argv.${RESET}"
             echo ""
             # Re-prompt on empty input so a stray Enter cannot silently produce
@@ -293,9 +308,10 @@ collect_backup_settings() {
 
     # Collect frequency preference
     PS3="$(echo -e "${BOLD}${BLUE}Choose backup frequency: ${RESET}")"
-    select frequency in "daily" "weekly" "monthly" "none"; do
+    BACKUP_INTERVAL=""
+    select frequency in "daily" "weekly" "monthly" "hourly" "none"; do
         case $frequency in
-        daily | weekly | monthly)
+        daily | weekly | monthly | hourly)
             BACKUP_FREQUENCY="$frequency"
             break
             ;;
@@ -309,9 +325,28 @@ collect_backup_settings() {
     done
     PS3="$original_ps3" # Restore the original PS3 value
 
-    # Collect the day for weekly / monthly schedules ( a daily job has no "day" )
+    # Collect the day for weekly / monthly schedules ( a daily job has no "day" ),
+    # or the interval for an hourly one.
     BACKUP_DAY=""
-    if [ "$BACKUP_FREQUENCY" == "weekly" ]; then
+    if [ "$BACKUP_FREQUENCY" == "hourly" ]; then
+        PS3="$(echo -e "${BOLD}${BLUE}Run the backup every: ${RESET}")"
+        select interval in "1 hour" "2 hours" "3 hours" "4 hours" "6 hours" "8 hours" "12 hours" "none"; do
+            case "$interval" in
+            none)
+                return
+                ;;
+            "")
+                echo -e "${RED}Invalid option. Please select a valid interval.${RESET}"
+                ;;
+            *)
+                BACKUP_INTERVAL="${interval%% *}"
+                break
+                ;;
+            esac
+        done
+        PS3="$original_ps3" # Restore the original PS3 value
+        echo -e "${BLUE}The time you choose next is the first run of the day; the backup then repeats every ${BACKUP_INTERVAL} hour(s).${RESET}"
+    elif [ "$BACKUP_FREQUENCY" == "weekly" ]; then
         PS3="$(echo -e "${BOLD}${BLUE}Choose the day of week to run the backup: ${RESET}")"
         select weekday in "Monday" "Tuesday" "Wednesday" "Thursday" "Friday" "Saturday" "Sunday" "none"; do
             case $weekday in
@@ -410,6 +445,24 @@ collect_backup_settings() {
         REMOTE_BACKUP_LOCATION="${REMOTE_BACKUP_LOCATION%/}"
     fi
 
+    # Without root there is no /etc/cron.d: the schedule goes into this user's
+    # crontab, or into a hosting panel's cron screen when crontab isn't offered.
+    BACKUP_SCHEDULER=""
+    if is_user_mode; then
+        local crontab_option="Your crontab ( added and checked automatically )"
+        user_crontab_usable 2>/dev/null || crontab_option="Your crontab ( not available on this server )"
+        PS3="$(echo -e "${BOLD}${BLUE}Where should the schedule run? ${RESET}")"
+        select scheduler in "$crontab_option" "A hosting panel's cron jobs ( you add the line shown next )"; do
+            case "$scheduler" in
+            "Your crontab ( added"*) BACKUP_SCHEDULER="crontab"; break ;;
+            "Your crontab ( not"*) echo -e "${RED}crontab can't be used by this account here; choose the hosting panel option.${RESET}" ;;
+            "A hosting panel"*) BACKUP_SCHEDULER="manual"; break ;;
+            *) echo -e "${RED}Invalid option.${RESET}" ;;
+            esac
+        done
+        PS3="$original_ps3"
+    fi
+
     # Make sure all required settings are available, otherwise, re-collect them
     if [[ -z "$BACKUP_DOMAIN" || -z "$BACKUP_FREQUENCY" || -z "$BACKUP_TIME" || -z "$RETENTION_PERIOD" || -z "$BACKUP_TYPE" ]]; then
 
@@ -426,6 +479,8 @@ collect_backup_settings() {
     echo -e "${BOLD}Backup Type:${RESET} $BACKUP_TYPE"
     if [ -n "$BACKUP_DAY" ]; then
         echo -e "${BOLD}Backup Frequency:${RESET} $BACKUP_FREQUENCY ( $BACKUP_DAY )"
+    elif [ "$BACKUP_FREQUENCY" == "hourly" ]; then
+        echo -e "${BOLD}Backup Frequency:${RESET} every $BACKUP_INTERVAL hour(s)"
     else
         echo -e "${BOLD}Backup Frequency:${RESET} $BACKUP_FREQUENCY"
     fi
@@ -435,6 +490,11 @@ collect_backup_settings() {
         echo -e "${BOLD}Excluded Locations:${RESET} $EXCLUDED_ITEMS"
     fi
     echo -e "${BOLD}Remote Backup Location:${RESET} $REMOTE_BACKUP_LOCATION"
+    if [ "$BACKUP_SCHEDULER" == "crontab" ]; then
+        echo -e "${BOLD}Schedule Runs From:${RESET} your crontab"
+    elif [ "$BACKUP_SCHEDULER" == "manual" ]; then
+        echo -e "${BOLD}Schedule Runs From:${RESET} your hosting panel ( you add the line )"
+    fi
 
     while true; do
         read -p "$(echo -e "${BOLD}${BLUE}Are you sure you want to proceed with the above configurations? (y/n): ${RESET}")" confirm
@@ -454,6 +514,72 @@ collect_backup_settings() {
         esac
     done
 
+}
+
+# Append the database export for the wp-config.php driver to a job script.
+# wp-config.php is read as text on every run, so a changed password is picked up
+# and the site's PHP never runs. The SQL is dumped as utf8mb4, which holds every
+# character a WordPress utf8 or utf8mb4 table can store.
+write_wpconfig_export_block() {
+    local script_path="$1" job_sudo="$2"
+    cat <<EOF >>"$script_path"
+# Export the database with mysqldump, using the login wp-config.php holds. The
+# file is parsed as text; the site's PHP is never run.
+db_filename=\${hash}_database_\${backup_date}.sql
+my_cnf="\${wp_owner_directory}/.bk-\${hash}.cnf"
+umask 077
+if ! wp_config_file=\$(wpconfig_locate "\${domain_path}") ||
+   ! db_name=\$(wpconfig_read_constant "\${wp_config_file}" DB_NAME) ||
+   ! db_user=\$(wpconfig_read_constant "\${wp_config_file}" DB_USER) ||
+   ! db_pass=\$(wpconfig_read_constant "\${wp_config_file}" DB_PASSWORD) ||
+   ! db_host=\$(wpconfig_read_constant "\${wp_config_file}" DB_HOST) ||
+   [ -z "\${db_name}" ] || [ -z "\${db_user}" ] ||
+   ! wpconfig_client_options "\${db_user}" "\${db_pass}" "\${db_host}" > "\${my_cnf}"; then
+    echo "[\${timestamp}] ERROR: wp-config.php did not hold a plain DB_NAME / DB_USER / DB_PASSWORD / DB_HOST. Aborting backup." >> "\${LOG_FILE}"
+    rm -f "\${my_cnf}"
+    exit 1
+fi
+if ! ${job_sudo}mysqldump --defaults-extra-file="\${my_cnf}" --single-transaction --quick --routines --events --triggers --no-tablespaces --default-character-set=utf8mb4 -- "\${db_name}" > "\${wp_owner_directory}/\${db_filename}"; then
+    echo "[\${timestamp}] ERROR: mysqldump export failed. Aborting backup." >> "\${LOG_FILE}"
+    ${job_sudo}rm -f "\${my_cnf}" "\${wp_owner_directory}/\${db_filename}"
+    exit 1
+fi
+${job_sudo}rm -f "\${my_cnf}"
+EOF
+}
+
+# A job scheduled from a hosting panel only runs once the operator adds its line
+# there. Interactive creation waits for proof that the panel's cron runs: a
+# temporary every-minute test line touching a marker. Skipping the proof is
+# allowed but stated plainly; Manage backups then shows when ( or whether ) a
+# scheduled run was recorded.
+confirm_manual_schedule() {
+    local mode="$1" expression="$2" script="$3" answer
+    echo ""
+    print_manual_schedule "$expression" "$script"
+    echo ""
+    if [ "$mode" != "interactive" ]; then
+        echo "The backup is not scheduled until that line is added. Manage backups shows when a scheduled run was last recorded."
+        return 0
+    fi
+    rm -f -- "$(cron_selftest_marker)"
+    echo -e "To confirm that your panel's cron really runs, also add this ${BOLD}temporary${RESET} test line ( every minute ):"
+    echo "  $(cron_selftest_line)"
+    echo ""
+    while true; do
+        read -p "$(echo -e "${BOLD}${BLUE}Press Enter once both lines are added ( or s to skip the check ): ${RESET}")" answer
+        if [ "${answer,,}" == "s" ]; then
+            echo -e "${YELLOW}Not verified. The backup runs only once that line is in place; Manage backups shows the last scheduled run.${RESET}"
+            return 0
+        fi
+        echo -e "${YELLOW}Waiting for the test line to run ( up to 2.5 minutes )...${RESET}"
+        if wait_for_cron_marker 150; then
+            record_cron_verified
+            echo -e "${GREEN}Your panel's cron runs. Remove the temporary test line now; keep the backup line.${RESET}"
+            return 0
+        fi
+        echo -e "${RED}The test line did not run within 2.5 minutes. Check the cron job in your panel ( schedule, command, and that cron jobs are enabled ), then try again.${RESET}"
+    done
 }
 
 generate_backup_script() {
@@ -553,8 +679,61 @@ create_backup_from_settings() {
         fi
     fi
 
+    # The wp-config.php driver reads the login as text and dumps with mysqldump;
+    # prove now that the values are plain literals and that they connect, rather
+    # than at the first scheduled run.
+    if [ "$db_driver" == "wpconfig" ] && [[ "$remote_backup_type" == "full" || "$remote_backup_type" == "database" ]]; then
+        local wp_config_file
+        if ! wp_config_file=$(wpconfig_locate "$backup_path"); then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}No wp-config.php was found for '${backup_path}'.${RESET}" >&2
+            return 1
+        fi
+        if ! command -v mysqldump >/dev/null 2>&1 || ! command -v mysql >/dev/null 2>&1; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}The wp-config.php driver needs the mysql and mysqldump clients on PATH.${RESET}" >&2
+            return 1
+        fi
+        if ! wpconfig_mysql "$wp_config_file" -N -B -e 'SELECT 1' >/dev/null; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}Could not connect with the database login in ${wp_config_file}.${RESET}" >&2
+            echo -e "${YELLOW}DB_NAME, DB_USER, DB_PASSWORD and DB_HOST must be plain quoted values there.${RESET}" >&2
+            return 1
+        fi
+    fi
+
+    # Without root nothing switches identity, so check up front what this account
+    # can actually do with the site instead of failing at the first scheduled run.
+    if is_user_mode; then
+        if [ "$remote_backup_type" == "incremental" ]; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}Incremental ( restic ) backups require root. Run this tool with sudo, or choose full, database or files.${RESET}" >&2
+            return 1
+        fi
+        if [ "$db_driver" == "wpcli" ] && [[ "$remote_backup_type" == "full" || "$remote_backup_type" == "database" ]] &&
+           [ "${WP_CLI_AVAILABLE:-true}" == false ]; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}wp-cli can't run here, so the wp-cli driver would fail. Use --db-driver wpconfig ( reads wp-config.php as text ).${RESET}" >&2
+            return 1
+        fi
+        if [ "$db_driver" == "wpcli" ] && [[ "$remote_backup_type" == "full" || "$remote_backup_type" == "database" ]] &&
+           ! site_php_runs_as_owner "$backup_path"; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}'${backup_path}' belongs to $(stat -c %U -- "$backup_path"), not $(id -un). Without root, wp-cli would run that site's PHP as you.${RESET}" >&2
+            echo -e "${YELLOW}Use the wp-config.php driver ( --db-driver wpconfig ): it reads the database login as text and never runs the site's code.${RESET}" >&2
+            return 1
+        fi
+        case "${BACKUP_SCHEDULER:-crontab}" in
+        crontab | manual) ;;
+        *)
+            echo -e "${RED}The scheduler must be crontab or manual.${RESET}" >&2
+            return 1
+            ;;
+        esac
+    fi
+
     # Validate and sanitize backup_frequency
-    if [ -z "$backup_frequency" ] || [[ ! "$backup_frequency" =~ ^(daily|weekly|monthly)$ ]]; then
+    if [ -z "$backup_frequency" ] || [[ ! "$backup_frequency" =~ ^(daily|weekly|monthly|hourly)$ ]]; then
         [ "$mode" == "interactive" ] && clear_screen "force"
         echo -e "${RED}A valid frequency must be selected from the available options.${RESET}" >&2
         return 1
@@ -585,6 +764,33 @@ create_backup_from_settings() {
         cron_expression="$cron_minute $cron_hour * * *"
         schedule="daily"
         schedule_label="Daily"
+        ;;
+    hourly)
+        # Intervals that divide a day evenly, so the run times are the same every
+        # day. The chosen time is the first run; cron's "start-23/step" repeats it.
+        local interval="${BACKUP_INTERVAL:-}" first_hour run_hour run_times=""
+        if [[ ! "$interval" =~ ^(1|2|3|4|6|8|12)$ ]]; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}An hourly backup needs an interval of 1, 2, 3, 4, 6, 8 or 12 hours.${RESET}" >&2
+            return 1
+        fi
+        first_hour=$((10#$cron_hour % interval))
+        if [ "$interval" -eq 1 ]; then
+            cron_expression="$cron_minute * * * *"
+        else
+            cron_expression="$cron_minute $first_hour-23/$interval * * *"
+        fi
+        for ((run_hour = first_hour; run_hour < 24; run_hour += interval)); do
+            run_times+="${run_times:+, }$(printf '%02d:%s' "$run_hour" "$cron_minute")"
+        done
+        schedule="hourly"
+        schedule_label="Every $interval hour(s)"
+        [ "$interval" -eq 1 ] || schedule_label+=" ($run_times)"
+        # A run still queued when the next one is due is reported as missed
+        # rather than piling up behind it.
+        if [ "$lock_timeout" -gt $((interval * 3600 - 300)) ]; then
+            lock_timeout=$((interval * 3600 - 300))
+        fi
         ;;
     weekly)
         # Map the chosen weekday name to its cron day-of-week number ( Sunday=0 )
@@ -655,6 +861,27 @@ create_backup_from_settings() {
         done
     fi
 
+    # Without root the job reads files with this account's own permissions; an
+    # unreadable file would silently be missing from every archive.
+    if is_user_mode && [ "$remote_backup_type" != "database" ]; then
+        local -a prune=()
+        local excluded unreadable
+        local -a prune_items=()
+        [ -z "$excluded_items" ] || IFS=',' read -ra prune_items <<<"$excluded_items"
+        for excluded in "${prune_items[@]}"; do
+            excluded=$(echo "$excluded" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::')
+            [ -n "$excluded" ] && prune+=(-path "${backup_path%/}/${excluded}" -prune -o)
+        done
+        unreadable=$(find "$backup_path" "${prune[@]}" \( ! -readable -o \( -type d ! -executable \) \) -print 2>/dev/null | head -n 5)
+        if [ -n "$unreadable" ]; then
+            [ "$mode" == "interactive" ] && clear_screen "force"
+            echo -e "${RED}$(id -un) cannot read everything under '${backup_path}', so the archive would be incomplete. For example:${RESET}" >&2
+            printf '  %s\n' "$unreadable" >&2
+            echo -e "${YELLOW}Fix the permissions, exclude those paths, or run this tool with sudo.${RESET}" >&2
+            return 1
+        fi
+    fi
+
     # Select the rclone remote. Interactive mode prompts and shows the list;
     # headless mode takes it from BACKUP_REMOTE and validates it once.
     if [ "$mode" == "interactive" ]; then
@@ -663,12 +890,12 @@ create_backup_from_settings() {
         echo ""
 
         # Get comma seperated list of remotes to give to the user as examples
-        local remotes_list=$(sudo rclone listremotes --long | awk -F ':' '{print $1}' | tr '\n' ', ')
+        local remotes_list=$(priv rclone listremotes --long | awk -F ':' '{print $1}' | tr '\n' ', ')
         remotes_list="${remotes_list%,}"
 
         # Show available remotes
         echo -e "${BOLD}Available rclone remotes:${RESET}"
-        sudo rclone listremotes --long
+        priv rclone listremotes --long
 
         # Use a while loop to make sure the user is prompted again if they made a mistake
         while true; do
@@ -703,6 +930,45 @@ create_backup_from_settings() {
 
     # Prepare the backup script and cron job based on frequency, time and the other options.
     if [ $rclone_remote_valid == true ]; then
+
+        # Root schedules through /etc/cron.d. Without root, make sure the chosen
+        # scheduler really runs jobs before creating one that depends on it.
+        local job_scheduler_name="root" job_path_env="" rclone_config_path=""
+        if is_user_mode; then
+            job_scheduler_name="${BACKUP_SCHEDULER:-crontab}"
+            if [ "$job_scheduler_name" == "crontab" ]; then
+                if ! user_crontab_usable; then
+                    echo -e "${RED}This account can't use crontab here. Add the schedule in your hosting panel instead ( --scheduler manual ).${RESET}" >&2
+                    return 1
+                fi
+                if ! cron_verified && ! verify_user_crontab_runs; then
+                    echo -e "${RED}Cron did not run a test entry from your crontab within 2.5 minutes, so scheduled backups would never run.${RESET}" >&2
+                    if [ "$mode" == "interactive" ]; then
+                        local use_panel
+                        read -p "$(echo -e "${BOLD}${BLUE}Add the schedule in your hosting panel instead? (y/n): ${RESET}")" use_panel
+                        [[ "${use_panel,,}" == "y" || "${use_panel,,}" == "yes" ]] || return 1
+                        job_scheduler_name="manual"
+                    else
+                        echo -e "${YELLOW}Use --scheduler manual and add the printed line in your hosting panel's cron jobs.${RESET}" >&2
+                        return 1
+                    fi
+                fi
+            fi
+            BACKUP_SCHEDULER="$job_scheduler_name"
+            # Cron starts jobs with a minimal environment. Record where this
+            # account's tools and rclone configuration are, so a scheduled run
+            # uses exactly what was verified here.
+            job_path_env="$PATH"
+            rclone_config_path=$(rclone config file 2>/dev/null | tail -n 1)
+            if [[ "$rclone_config_path" != /* ]] || [ ! -f "$rclone_config_path" ]; then
+                echo -e "${RED}Could not locate this account's rclone configuration file ( rclone config file ).${RESET}" >&2
+                return 1
+            fi
+        fi
+        local job_sudo job_tmp='/var/tmp'
+        job_sudo=$(job_privilege_prefix)
+        # User-mode jobs stage in their recorded work_root ( see the header ).
+        is_user_mode && job_tmp='"${work_root}"'
 
         # Check if the cron scripts directory exists, and create it if it doesn't
         prepare_operator_directory "$CRON_SCRIPTS_DIR" || return 1
@@ -770,11 +1036,40 @@ fi
 set -e
 set -o pipefail
 umask 077
+EOF
+        if is_user_mode; then
+            cat <<EOF >>"$script_path"
+
+# This job runs without root ( user mode ). Cron starts it with a minimal
+# environment, so it restores the PATH and rclone configuration it was created
+# and verified with.
+job_path_b64=$(printf '%s' "$job_path_env" | base64 -w0)
+PATH=\$(printf '%s' "\${job_path_b64}" | base64 -d)
+export PATH
+rclone_config_b64=$(printf '%s' "$rclone_config_path" | base64 -w0)
+RCLONE_CONFIG=\$(printf '%s' "\${rclone_config_b64}" | base64 -d)
+export RCLONE_CONFIG
+scheduler_b64=$(printf '%s' "$job_scheduler_name" | base64 -w0)
+# Archives and dumps are staged in this account's private working directory.
+work_root_b64=$(printf '%s' "$(work_directory)" | base64 -w0)
+work_root=\$(printf '%s' "\${work_root_b64}" | base64 -d)
+[ -d "\${work_root}" ] || mkdir -m 700 -- "\${work_root}"
+BACKUP_WORK_ROOT="\${work_root}"
+EOF
+        fi
+        cat <<EOF >>"$script_path"
 
 $(declare -f mysql_option_quote mysql_client_options)
 $(declare -f prepare_backup_lock)
 $(declare -f read_notification_email)
 $(declare -f run_site_reader create_site_tar create_site_archive create_incremental_tree)
+EOF
+        if [ "$db_driver" == "wpconfig" ]; then
+            cat <<EOF >>"$script_path"
+$(declare -f wpconfig_locate wpconfig_read_constant wpconfig_client_options)
+EOF
+        fi
+        cat <<EOF >>"$script_path"
 
 # Bind the reviewed descriptor-based reader to this standalone generated job.
 BACKUP_EXTRACTOR_B64=$(base64 -w0 "$(dirname "${BASH_SOURCE[0]}")/restore-files.py")
@@ -789,7 +1084,7 @@ COMPAT_LOCK_FILE=\$(printf '%s' "\${COMPAT_LOCK_FILE_b64}" | base64 -d)
 
 # Never stage archives in the installation directory, which may itself be served
 # by a web server. Every run owns a fresh private directory, with no shared sweep.
-tmp_path=\$(mktemp -d /var/tmp/rclone-automated-backups.XXXXXXXXXX)
+tmp_path=\$(mktemp -d ${job_tmp}/rclone-automated-backups.XXXXXXXXXX)
 wp_owner_directory=""
 backup_cleanup() {
     local rc=\$?
@@ -802,11 +1097,11 @@ backup_cleanup() {
         rm -f -- "\${wp_owner_directory}/database.sql"
     fi
     case "\${wp_owner_directory}" in
-        /var/tmp/rclone-automated-backups-db.*)
+        ${job_tmp}/rclone-automated-backups-db.*)
             [ ! -L "\${wp_owner_directory}" ] && rm -rf -- "\${wp_owner_directory}" ;;
     esac
     case "\${tmp_path}" in
-        /var/tmp/rclone-automated-backups.*)
+        ${job_tmp}/rclone-automated-backups.*)
             [ ! -L "\${tmp_path}" ] && rm -rf -- "\${tmp_path}" ;;
     esac
     exit "\$rc"
@@ -883,6 +1178,31 @@ else
 fi
 unset -f _is_cli_php
 
+EOF
+        if is_user_mode; then
+            cat <<EOF >>"$script_path"
+# Without root this job cannot switch to the site owner. It runs the site's PHP
+# only when it is the owner; anything else would give the site this account's
+# access, so it stops instead.
+run_wp_cli_as() {
+    local wp_user="\$1"
+    shift
+    if [ "\$(id -u "\${wp_user}")" != "\$(id -u)" ]; then
+        echo "WordPress at '\${domain_path}' now belongs to '\${wp_user}', not '\$(id -un)'. This job runs without root and will not run that site's PHP; recreate it with the wp-config.php database driver." >&2
+        return 1
+    fi
+    (
+        cd "\${domain_path}" || exit 1
+        if [ -n "\${wp_php}" ]; then
+            "\${wp_php}" "\${wp_cli}" "\$@"
+        else
+            "\${wp_cli}" "\$@"
+        fi
+    )
+}
+EOF
+        else
+            cat <<EOF >>"$script_path"
 run_wp_cli_as() {
     local wp_user="\$1"
     shift
@@ -901,11 +1221,17 @@ run_wp_cli_as() {
         fi
     )
 }
+EOF
+        fi
+        # The wp-config.php driver never runs wp-cli or PHP either.
+        local wp_cli_guard='[ "${type}" != "files" ] && [ "${db_driver}" != "mysqldump" ]'
+        [ "$db_driver" != "wpconfig" ] || wp_cli_guard+=' && [ "${db_driver}" != "wpconfig" ]'
+        cat <<EOF >>"$script_path"
 
 # wp-cli and PHP are only needed when the database step uses the wp-cli driver.
 # A files-only backup or a mysqldump-driven dump does not need them, so skip
 # the guards in those cases.
-if [ "\${type}" != "files" ] && [ "\${db_driver}" != "mysqldump" ]; then
+if ${wp_cli_guard}; then
     if [ ! -f "\${wp_cli}" ]; then
         echo "[\${timestamp}] ERROR: wp-cli not found at '\${wp_cli}'. Aborting backup." >> "\${LOG_FILE}"
         exit 1
@@ -1079,16 +1405,21 @@ EOF
             cat <<EOF >>"$script_path"
 
 # Get the wp installation folder owner
-wp_owner=\$(sudo stat -c "%U" "\${domain_path}")
+wp_owner=\$(${job_sudo}stat -c "%U" "\${domain_path}")
 
 # Use a fresh private directory, outside the document root, for database backups.
-wp_owner_directory=\$(mktemp -d /var/tmp/rclone-automated-backups-db.XXXXXXXXXX)
+wp_owner_directory=\$(mktemp -d ${job_tmp}/rclone-automated-backups-db.XXXXXXXXXX)
 chmod 700 "\${wp_owner_directory}"
 
 echo "[\${timestamp}] - WP folder owner found: '\${wp_owner}'" >> "\${LOG_FILE}"
 echo "[\${timestamp}] - Using temp directory: '\${wp_owner_directory}'" >> "\${LOG_FILE}"
 
 
+EOF
+            if [ "$db_driver" == "wpconfig" ]; then
+                write_wpconfig_export_block "$script_path" "$job_sudo"
+            else
+                cat <<EOF >>"$script_path"
 # Export the database using either wp-cli ( reads wp-config.php ) or mysqldump
 # ( uses the credentials baked at the top of this script ). mysqldump passes
 # credentials via --defaults-extra-file so they never appear in argv.
@@ -1097,28 +1428,31 @@ if [ "\${db_driver}" = "mysqldump" ]; then
     my_cnf="\${wp_owner_directory}/.bk-\${hash}.cnf"
     umask 077
     mysql_client_options "\${db_user}" "\${db_pass}" "\${db_host}" > "\${my_cnf}"
-    if ! sudo mysqldump --defaults-extra-file="\${my_cnf}" --single-transaction --quick --routines --events --triggers -- "\${db_name}" > "\${wp_owner_directory}/\${db_filename}"; then
+    if ! ${job_sudo}mysqldump --defaults-extra-file="\${my_cnf}" --single-transaction --quick --routines --events --triggers -- "\${db_name}" > "\${wp_owner_directory}/\${db_filename}"; then
         echo "[\${timestamp}] ERROR: mysqldump export failed. Aborting backup." >> "\${LOG_FILE}"
-        sudo rm -f "\${my_cnf}" "\${wp_owner_directory}/\${db_filename}"
+        ${job_sudo}rm -f "\${my_cnf}" "\${wp_owner_directory}/\${db_filename}"
         exit 1
     fi
-    sudo rm -f "\${my_cnf}"
+    ${job_sudo}rm -f "\${my_cnf}"
 else
     db_name=\$(run_wp_cli_as "\${wp_owner}" config get DB_NAME --path="\${domain_path}" --skip-plugins --skip-themes)
     db_filename=\${hash}_database_\${backup_date}.sql
     if ! run_wp_cli_as "\${wp_owner}" db export - --path="\${domain_path}" --skip-plugins --skip-themes > "\${wp_owner_directory}/\${db_filename}"; then
         echo "[\${timestamp}] ERROR: database export failed. Aborting backup." >> "\${LOG_FILE}"
-        sudo rm -f "\${wp_owner_directory}/\${db_filename}"
+        ${job_sudo}rm -f "\${wp_owner_directory}/\${db_filename}"
         exit 1
     fi
 fi
+EOF
+            fi
+            cat <<EOF >>"$script_path"
 
 echo "[\${timestamp}] - Compressing the database export" >> "\${LOG_FILE}"
 
 # Compress the SQL dump to reduce transfer size and remote storage usage
-if ! sudo gzip -f "\${wp_owner_directory}/\${db_filename}"; then
+if ! ${job_sudo}gzip -f "\${wp_owner_directory}/\${db_filename}"; then
     echo "[\${timestamp}] ERROR: database compression failed. Aborting backup." >> "\${LOG_FILE}"
-    sudo rm -f "\${wp_owner_directory}/\${db_filename}" "\${wp_owner_directory}/\${db_filename}.gz"
+    ${job_sudo}rm -f "\${wp_owner_directory}/\${db_filename}" "\${wp_owner_directory}/\${db_filename}.gz"
     exit 1
 fi
 db_archive="\${wp_owner_directory}/\${db_filename}.gz"
@@ -1126,9 +1460,9 @@ db_archive="\${wp_owner_directory}/\${db_filename}.gz"
 echo "[\${timestamp}] - Sending the database backup to remote location "\${rclone_remote}" using rclone" >> "\${LOG_FILE}"
 
 # Copy the compressed database backup to the remote location using rclone
-if ! sudo rclone copy "\${db_archive}" "\${rclone_remote}:\${remote_backup_location}"; then
+if ! ${job_sudo}rclone copy "\${db_archive}" "\${rclone_remote}:\${remote_backup_location}"; then
     echo "[\${timestamp}] ERROR: rclone copy failed. Aborting backup." >> "\${LOG_FILE}"
-    sudo rm -f "\${db_archive}"
+    ${job_sudo}rm -f "\${db_archive}"
     exit 1
 fi
 
@@ -1136,12 +1470,12 @@ echo "[\${timestamp}] - database backup sent to the remote location successfully
 echo "[\${timestamp}] - Delete the internally generated database backup to free space" >> "\${LOG_FILE}"
 
 # Delete the locally generated database archive
-sudo rm -f "\${db_archive}"
+${job_sudo}rm -f "\${db_archive}"
 
 echo "[\${timestamp}] - Delete backups older than \${retention_period} days from remote location "\${rclone_remote}" using rclone" >> "\${LOG_FILE}"
 
 # Delete old backups from remote ( retention logic )
-sudo rclone delete --min-age "\${retention_period}d" --include "\${hash}_*" "\${rclone_remote}:\${remote_backup_location}"
+${job_sudo}rclone delete --min-age "\${retention_period}d" --include "\${hash}_*" "\${rclone_remote}:\${remote_backup_location}"
 
 EOF
 
@@ -1165,7 +1499,7 @@ echo "[\${timestamp}] - Attempting direct tar backup" >> "\${LOG_FILE}"
 
 backup_success=false
 
-if sudo test "\${call_type}" = "restore"; then
+if ${job_sudo}test "\${call_type}" = "restore"; then
     # Pre-restore: tar without excludes so the restore-baseline is complete
     if create_site_archive "\${backup_filename}.tmp" "\${domain_path}" '' 2>> "\${LOG_FILE}"; then
         backup_success=true
@@ -1185,12 +1519,12 @@ fi
 
 if [ "\$backup_success" = false ]; then
     echo "[\${timestamp}] ERROR: tar backup failed" >> "\${LOG_FILE}"
-    sudo rm -f "\${backup_filename}.tmp"
+    ${job_sudo}rm -f "\${backup_filename}.tmp"
     exit 1
 fi
 
 # Rename the temporary backup file to the actual name to indicate that the compression completed
-sudo mv "\${backup_filename}.tmp" "\${backup_filename}"
+${job_sudo}mv "\${backup_filename}.tmp" "\${backup_filename}"
 
 # --- End Backup Logic ---
 
@@ -1198,9 +1532,9 @@ echo "[\${timestamp}] - backup archive generated: "\${backup_filename}"" >> "\${
 echo "[\${timestamp}] - Sending the backup file to remote location "\${rclone_remote}" using rclone" >> "\${LOG_FILE}"
 
 # Copy the generated backup to the remote location using rclone
-if ! sudo rclone copy "\${backup_filename}" "\${rclone_remote}:\${remote_backup_location}"; then
+if ! ${job_sudo}rclone copy "\${backup_filename}" "\${rclone_remote}:\${remote_backup_location}"; then
     echo "[\${timestamp}] ERROR: rclone copy failed. Aborting backup." >> "\${LOG_FILE}"
-    sudo rm -f "\${backup_filename}"
+    ${job_sudo}rm -f "\${backup_filename}"
     exit 1
 fi
 
@@ -1208,12 +1542,12 @@ echo "[\${timestamp}] - backup file sent to the remote location successfully" >>
 echo "[\${timestamp}] - Delete the internally generated backup files to free space" >> "\${LOG_FILE}"
 
 # Delete the generated backup archive
-sudo rm -- "\${backup_filename}"
+${job_sudo}rm -- "\${backup_filename}"
 
 echo "[\${timestamp}] - Delete backups older than \${retention_period} days from remote location "\${rclone_remote}" using rclone" >> "\${LOG_FILE}"
 
 # Delete old backups from remote ( retention logic )
-sudo rclone delete --min-age "\${retention_period}d" --include "\${hash}_*" "\${rclone_remote}:\${remote_backup_location}"
+${job_sudo}rclone delete --min-age "\${retention_period}d" --include "\${hash}_*" "\${rclone_remote}:\${remote_backup_location}"
 
 EOF
 
@@ -1222,10 +1556,10 @@ EOF
             cat <<EOF >>"$script_path"
 
 # Get the wp installation folder owner
-wp_owner=\$(sudo stat -c "%U" "\${domain_path}")
+wp_owner=\$(${job_sudo}stat -c "%U" "\${domain_path}")
 
 # Use a fresh private directory, outside the document root, for database backups.
-wp_owner_directory=\$(mktemp -d /var/tmp/rclone-automated-backups-db.XXXXXXXXXX)
+wp_owner_directory=\$(mktemp -d ${job_tmp}/rclone-automated-backups-db.XXXXXXXXXX)
 chmod 700 "\${wp_owner_directory}"
 
 echo "[\${timestamp}] - WP folder owner found: '\${wp_owner}'" >> "\${LOG_FILE}"
@@ -1238,6 +1572,11 @@ if [[ "\${domain_path}" == */htdocs ]]; then
     wp_config_path="\${domain_path%/htdocs}"
 fi
 
+EOF
+            if [ "$db_driver" == "wpconfig" ]; then
+                write_wpconfig_export_block "$script_path" "$job_sudo"
+            else
+                cat <<EOF >>"$script_path"
 # Export the database using either wp-cli ( reads wp-config.php ) or mysqldump
 # ( uses the credentials baked at the top of this script ).
 if [ "\${db_driver}" = "mysqldump" ]; then
@@ -1245,21 +1584,24 @@ if [ "\${db_driver}" = "mysqldump" ]; then
     my_cnf="\${wp_owner_directory}/.bk-\${hash}.cnf"
     umask 077
     mysql_client_options "\${db_user}" "\${db_pass}" "\${db_host}" > "\${my_cnf}"
-    if ! sudo mysqldump --defaults-extra-file="\${my_cnf}" --single-transaction --quick --routines --events --triggers -- "\${db_name}" > "\${wp_owner_directory}/\${db_filename}"; then
+    if ! ${job_sudo}mysqldump --defaults-extra-file="\${my_cnf}" --single-transaction --quick --routines --events --triggers -- "\${db_name}" > "\${wp_owner_directory}/\${db_filename}"; then
         echo "[\${timestamp}] ERROR: mysqldump export failed. Aborting backup." >> "\${LOG_FILE}"
-        sudo rm -f "\${my_cnf}" "\${wp_owner_directory}/\${db_filename}"
+        ${job_sudo}rm -f "\${my_cnf}" "\${wp_owner_directory}/\${db_filename}"
         exit 1
     fi
-    sudo rm -f "\${my_cnf}"
+    ${job_sudo}rm -f "\${my_cnf}"
 else
     db_name=\$(run_wp_cli_as "\${wp_owner}" config get DB_NAME --path="\${domain_path}" --skip-plugins --skip-themes)
     db_filename=\${hash}_database_\${backup_date}.sql
     if ! run_wp_cli_as "\${wp_owner}" db export - --path="\${domain_path}" --skip-plugins --skip-themes > "\${wp_owner_directory}/\${db_filename}"; then
         echo "[\${timestamp}] ERROR: database export failed. Aborting backup." >> "\${LOG_FILE}"
-        sudo rm -f "\${wp_owner_directory}/\${db_filename}"
+        ${job_sudo}rm -f "\${wp_owner_directory}/\${db_filename}"
         exit 1
     fi
 fi
+EOF
+            fi
+            cat <<EOF >>"$script_path"
 
 if [ \${call_type} == "restore" ]; then
     echo "[\${timestamp}] - Generating pre-restore backup archive" >> "\${LOG_FILE}"
@@ -1281,7 +1623,7 @@ if ! create_site_archive "\${backup_filename}.tmp" "\${domain_path}" "\${wp_owne
 fi
 
 # Rename the temporary backup file to the actual name to indicate that the compression completed
-sudo mv "\${backup_filename}.tmp" "\${backup_filename}"
+${job_sudo}mv "\${backup_filename}.tmp" "\${backup_filename}"
 
 # --- End Backup Logic ---
 
@@ -1289,9 +1631,9 @@ echo "[\${timestamp}] - backup archive generated: "\${backup_filename}"" >> "\${
 echo "[\${timestamp}] - Sending the backup file to remote location "\${rclone_remote}" using rclone" >> "\${LOG_FILE}"
 
 # Copy the generated backup to the remote location using rclone
-if ! sudo rclone copy "\${backup_filename}" "\${rclone_remote}:\${remote_backup_location}"; then
+if ! ${job_sudo}rclone copy "\${backup_filename}" "\${rclone_remote}:\${remote_backup_location}"; then
     echo "[\${timestamp}] ERROR: rclone copy failed. Aborting backup." >> "\${LOG_FILE}"
-    sudo rm -f "\${backup_filename}" "\${wp_owner_directory}/\${db_filename}"
+    ${job_sudo}rm -f "\${backup_filename}" "\${wp_owner_directory}/\${db_filename}"
     exit 1
 fi
 
@@ -1299,13 +1641,13 @@ echo "[\${timestamp}] - backup file sent to the remote location successfully" >>
 echo "[\${timestamp}] - Delete the internally generated backup files to free space" >> "\${LOG_FILE}"
 
 # Delete the generated backup archive and database
-sudo rm -- "\${backup_filename}"
-sudo rm -- "\${wp_owner_directory}/\${db_filename}"
+${job_sudo}rm -- "\${backup_filename}"
+${job_sudo}rm -- "\${wp_owner_directory}/\${db_filename}"
 
 echo "[\${timestamp}] - Delete backups older than \${retention_period} days from remote location "\${rclone_remote}" using rclone" >> "\${LOG_FILE}"
 
 # Delete old backups from remote ( retention logic )
-sudo rclone delete --min-age "\${retention_period}d" --include "\${hash}_*" "\${rclone_remote}:\${remote_backup_location}"
+${job_sudo}rclone delete --min-age "\${retention_period}d" --include "\${hash}_*" "\${rclone_remote}:\${remote_backup_location}"
 
 EOF
         fi
@@ -1337,6 +1679,17 @@ else
     echo "[\${timestamp}] WARNING: the backup succeeded, but its success record for monitoring could not be written to \${status_dir}" >> "\${LOG_FILE}"
     if [ -n "\${status_tmp:-}" ]; then rm -f -- "\${status_tmp}"; fi
 fi
+EOF
+        if is_user_mode; then
+            cat <<EOF >>"$script_path"
+# A successful run started by the schedule ( not the first run or a pre-restore
+# backup ) proves that the scheduler runs this job; the manager shows its time.
+if [ "\${call_type}" = "backup" ] && ! touch -- "\${status_dir}/\${status_job}.scheduled"; then
+    echo "[\${timestamp}] WARNING: could not record this scheduled run in \${status_dir}" >> "\${LOG_FILE}"
+fi
+EOF
+        fi
+        cat <<EOF >>"$script_path"
 echo "[\${timestamp}] BACK UP FINISHED (\${type}): $backup_frequency backup for \${domain} has completed successfully" >> "\${LOG_FILE}"
 
 # Make sure to close the log file when done
@@ -1344,36 +1697,18 @@ exec 3>&-
 EOF
 
         # Give the script the right permissions ( only owner can read/write/execute )
-        sudo chmod 700 "$script_path"
+        priv chmod 700 "$script_path"
 
-        # Register the cron schedule ( the durable part - do this before the
-        # first backup, which can take a while ).
-        if [ ! -f "$CRON_FILE" ]; then
-            sudo touch "$CRON_FILE"     # Create the cron file
-            sudo chmod 644 "$CRON_FILE" # Ensure the file has the correct permissions
+        # Register the schedule ( the durable part - do this before the first
+        # backup, which can take a while ). Root writes /etc/cron.d; without root
+        # it is this user's crontab, or a line the operator adds in their panel.
+        # Writers serialize on a lock, so concurrent headless runs ( eg; a bulk
+        # rollout that scripts 30 sites in parallel ) cannot duplicate lines.
+        if ! schedule_install "$cron_expression" "$script_path" "$job_scheduler_name"; then
+            echo -e "${RED}The backup job was created but could not be scheduled. Enable it from Manage backups once the cause above is fixed.${RESET}" >&2
+            update_definitions_state
+            return 1
         fi
-        # Add the cron job, unless an identical entry ( or one for the same script )
-        # already exists in either the current or legacy cron file.
-        #
-        # The grep-then-append is guarded by an exclusive flock so concurrent
-        # headless runs ( eg; a bulk rollout that scripts 30 sites in parallel )
-        # cannot race and produce duplicate cron lines.
-        local cron_script cron_line
-        printf -v cron_script '%q' "$(operator_path "$script_path")"
-        # Cron interprets percent signs before passing its command to a shell.
-        cron_script="${cron_script//%/\\%}"
-        cron_line="$cron_expression root /bin/bash $cron_script"
-        (
-            prepare_backup_lock /tmp/rclone-automated-backups-cron-write.lock || return 1
-            exec 8<>"/tmp/rclone-automated-backups-cron-write.lock"
-            flock 8
-            if grep -Fqx "$cron_line" "$CRON_FILE" "$COMPAT_CRON_FILE" 2>/dev/null \
-                || grep -Fq "$(basename "$script_path")" "$CRON_FILE" "$COMPAT_CRON_FILE" 2>/dev/null; then
-                echo -e "${YELLOW}A cron entry for this backup already exists, skipping cron update.${RESET}"
-            else
-                echo "$cron_line" >>"$CRON_FILE"
-            fi
-        )
 
         # Show success message
         if [ "$mode" == "interactive" ]; then
@@ -1382,6 +1717,9 @@ EOF
             echo ""
         else
             echo "Backup created for ${backup_domain} (${remote_backup_type}, ${schedule_label}) -> ${rclone_remote_name}:${remote_backup_location}"
+        fi
+        if [ "$job_scheduler_name" == "manual" ]; then
+            confirm_manual_schedule "$mode" "$cron_expression" "$script_path" || return 1
         fi
         # Update definitions state variables
         update_definitions_state
@@ -1402,7 +1740,7 @@ EOF
             # The backup script logs its detail to "$LOG_FILE"; here we only
             # report whether it succeeded.
             echo -e "${YELLOW}Running the first backup now ( this can take a while )...${RESET}"
-            if sudo bash "$script_path" "initial"; then
+            if priv bash "$script_path" "initial"; then
                 echo -e "${GREEN}First backup completed. Backups will continue on the schedule.${RESET}"
             else
                 echo -e "${RED}First backup FAILED - check the log: $LOG_FILE${RESET}" >&2
@@ -1443,12 +1781,15 @@ print_repeat_hint() {
     hint_exclude="$EXCLUDED_ITEMS"
     [ -z "$hint_exclude" ] && hint_exclude="none"
 
-    local hint="  sudo bash \"$SCRIPT_DIR/config.sh\""
+    local hint="  $(tool_command)"
+    local secret_owner="root"
+    is_user_mode && secret_owner="you"
     hint+=" --domain \"$BACKUP_DOMAIN\""
     hint+=" --path \"$hint_path\""
     hint+=" --type \"$BACKUP_TYPE\""
     hint+=" --frequency \"$BACKUP_FREQUENCY\""
     [ -n "$BACKUP_DAY" ] && hint+=" --day \"$BACKUP_DAY\""
+    [ "$BACKUP_FREQUENCY" == "hourly" ] && hint+=" --every \"$BACKUP_INTERVAL\""
     hint+=" --time \"$BACKUP_TIME\""
     hint+=" --retention \"$RETENTION_PERIOD\""
     hint+=" --remote \"$BACKUP_REMOTE\""
@@ -1463,14 +1804,17 @@ print_repeat_hint() {
         hint+=" --db-driver \"mysqldump\""
         hint+=" --db-name \"$DB_NAME\""
         hint+=" --db-user \"$DB_USER\""
-        hint+=" --db-pass-file \"<root-only file with your database password>\""
+        hint+=" --db-pass-file \"<${secret_owner}-only file with your database password>\""
         [ -n "$DB_HOST" ] && [ "$DB_HOST" != "localhost" ] && hint+=" --db-host \"$DB_HOST\""
+    elif [ "${DB_DRIVER:-wpcli}" == "wpconfig" ] && [ "$BACKUP_TYPE" != "files" ]; then
+        hint+=" --db-driver \"wpconfig\""
     fi
+    [ -n "${BACKUP_SCHEDULER:-}" ] && hint+=" --scheduler \"$BACKUP_SCHEDULER\""
     hint+=" --yes"
 
     echo -e "${BOLD}To create this backup again ( or script it ), run:${RESET}"
     echo -e "${GREEN}${hint}${RESET}"
     [ "$BACKUP_TYPE" == "incremental" ] && echo -e "${YELLOW}Put the password you set for this backup in a file only root can read ( chmod 600 ) and use its path.${RESET}"
-    [ "${DB_DRIVER:-wpcli}" == "mysqldump" ] && echo -e "${YELLOW}Put the database password in a file only root can read ( chmod 600 ) and use its path.${RESET}"
+    [ "${DB_DRIVER:-wpcli}" == "mysqldump" ] && echo -e "${YELLOW}Put the database password in a file only ${secret_owner} can read ( chmod 600 ) and use its path.${RESET}"
     echo ""
 }

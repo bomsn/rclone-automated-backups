@@ -2,6 +2,7 @@
 
 # Definitions file persistence and derived state variables
 source "$(dirname "${BASH_SOURCE[0]}")/locking.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
 
 # Function to save definitions to the file
 update_definitions() {
@@ -47,7 +48,7 @@ update_definitions_state() {
 
     # Check if rclone is configured by listing remotes
     IS_RCLONE_CONFIGURED=false
-    if sudo rclone listremotes --long 2>&1 | grep -qEv 'NOTICE:'; then
+    if priv rclone listremotes --long 2>&1 | grep -qEv 'NOTICE:'; then
         IS_RCLONE_CONFIGURED=true
     fi
 
@@ -71,7 +72,7 @@ persist_new_domain() {
     local new_path="$2"
     # Only one config.sh exists on disk at a time, so a single lock file is
     # sufficient ( no compat lock needed after the rename ).
-    local lock_file="/tmp/rclone-automated-backups-definitions.lock"
+    local lock_file="${DEFINITIONS_LOCK_FILE:-/tmp/rclone-automated-backups-definitions.lock}"
     local i exists=false
 
     prepare_backup_lock "$lock_file" || return 1

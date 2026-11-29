@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # Domain/site management: discovery, manual entry, deletion
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
 
 # Resolve the actual WordPress files directory for a given path.
 # Echoes the resolved path, or an empty string when no WordPress install is found.
@@ -234,6 +235,10 @@ add_domain_discover() {
     # Candidate web roots across common stacks ( generic, WordOps, cPanel, Plesk,
     # OpenLiteSpeed/CyberPanel, Bitnami ). Roots that don't exist are simply skipped.
     local candidate_roots=("/var/www" "/srv/www" "/usr/share/nginx/html" "/home" "/opt/bitnami")
+    # Without root, sites usually live under the account's own home.
+    if is_user_mode && [ -d "$HOME" ] && [[ "$HOME" != /home && "$HOME" != /home/* ]]; then
+        candidate_roots+=("$HOME")
+    fi
 
     # Collect wp-config.php locations ( depth-limited, heavy dirs pruned, errors hidden )
     local config_files=()
@@ -242,7 +247,7 @@ add_domain_discover() {
         [ -d "$root" ] || continue
         while IFS= read -r cfg; do
             [ -n "$cfg" ] && config_files+=("$cfg")
-        done < <(sudo find "$root" -maxdepth 5 -type d \( -name node_modules -o -name '.git' -o -path '*/wp-content/uploads' \) -prune -o -name wp-config.php -type f -print 2>/dev/null)
+        done < <(priv find "$root" -maxdepth 5 -type d \( -name node_modules -o -name '.git' -o -path '*/wp-content/uploads' \) -prune -o -name wp-config.php -type f -print 2>/dev/null)
     done
 
     # Resolve each install and read its real domain ( de-duplicated by path and domain )
@@ -258,7 +263,7 @@ add_domain_discover() {
         [[ "$seen_paths" == *" $wp_path "* ]] && continue
         seen_paths+="$wp_path "
 
-        owner=$(sudo stat -c "%U" "$wp_path" 2>/dev/null)
+        owner=$(priv stat -c "%U" "$wp_path" 2>/dev/null)
         # Read the canonical domain from WordPress itself ( stack-agnostic )
         site_domain=""
         if [ -n "$owner" ]; then

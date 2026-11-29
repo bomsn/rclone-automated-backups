@@ -1,6 +1,7 @@
 #!/bin/bash
 
 # rclone configuration wrapper
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
 
 # A wrapper function that triggers `rclone config` to allow using to create new remotes, edit existing..etc
 configure_rclone() {
@@ -9,7 +10,7 @@ configure_rclone() {
 
     local configure_rclone=false
     # If there is an existing list of remotes, allow user to decide whether to configure rclone or not
-    if sudo rclone listremotes --long 2>&1 | grep -qEv 'NOTICE:'; then
+    if priv rclone listremotes --long 2>&1 | grep -qEv 'NOTICE:'; then
         # Add a title
         echo -e "${BOLD}${UNDERLINE}Re-configure rclone${RESET}"
 
@@ -34,7 +35,7 @@ configure_rclone() {
         echo -e "${YELLOW}Initializing rclone configuration ...${RESET}"
         echo ""
         # Start the configuration
-        sudo rclone config
+        priv rclone config
     fi
 
     # Clear screen

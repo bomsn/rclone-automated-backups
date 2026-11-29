@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
+
 # Verify the exact destination without overwriting an existing customer file.
 # The unpredictable object is removed only after its content is read back.
 verify_rclone_destination() {
     local remote=$1 directory=$2 temporary name destination expected observed
-    temporary=$(umask 077; mktemp -d /var/tmp/rclone-remote-probe.XXXXXXXXXXXX) || return 1
+    temporary=$(umask 077; mktemp -d "$(work_directory)"/rclone-remote-probe.XXXXXXXXXXXX) || return 1
     name=".rclone-probe-$(basename "$temporary").txt"
     destination="${remote}:${directory%/}/${name}"
     if ! head -c 32 /dev/urandom | base64 > "$temporary/probe"; then

@@ -9,7 +9,7 @@ WordPress is the primary, fully-supported use case. The tool also handles non-Wo
 ## Requirements
 
 Always required:
-- SSH and root access to your server. The script manages system cron, so it must be run as root ( via `sudo` ).
+- SSH access to your server. Run the tool with `sudo` to manage server-wide backups through system cron. Without root ( managed hosting, a control panel's site user, an account that manages several sites ) it runs in user mode instead: see [Running without root](#running-without-root).
 - [rclone](https://rclone.org/) installed.
 
 Required for WordPress backups using the wp-cli driver ( the default for `full` / `database` / `incremental` types ):
@@ -20,7 +20,7 @@ Required for WordPress backups using the wp-cli driver ( the default for `full` 
   - `/usr/local/bin/php` or `/usr/bin/php` ( standard fallbacks )
 - On servers with several PHP versions ( CloudPanel, Plesk ), pass `--php-binary /usr/bin/php8.3` ( your site's version ) when creating a backup. The backup then always uses that PHP and stops with an error if it is removed, instead of quietly using another version.
 
-Required for the `mysqldump` database driver ( alternative to wp-cli, used for non-WP databases or when wp-cli is unavailable ):
+Required for the `mysqldump` and `wpconfig` database drivers ( alternatives to wp-cli ):
 - `mysqldump` and `mysql` client binaries.
 
 Required for the `files` backup type:
@@ -59,7 +59,7 @@ sudo bash config.sh
 
 You'll have options to add domains and configure backups.
 
-The script will guide you through the process. When adding a site, you can let the script auto-discover WordPress installs on the server and pick from a list, enter a WordPress path manually, or enter a non-WordPress directory ( for use with the `files` type or the `mysqldump` driver ). Then configure your rclone remote( s ) and create backups, choosing a type ( see [Backup types](#backup-types) ), a schedule ( daily; weekly on a weekday you pick; or monthly on a day you pick, including the last day of the month ), a backup time and a retention period. When configuring a backup the script also auto-detects cache and junk folders ( caches, `node_modules`, backup-plugin folders, stray logs ) and offers to exclude them.
+The script will guide you through the process. When adding a site, you can let the script auto-discover WordPress installs on the server and pick from a list, enter a WordPress path manually, or enter a non-WordPress directory ( for use with the `files` type or the `mysqldump` driver ). Then configure your rclone remote( s ) and create backups, choosing a type ( see [Backup types](#backup-types) ), a schedule ( every 1, 2, 3, 4, 6, 8 or 12 hours; daily; weekly on a weekday you pick; or monthly on a day you pick, including the last day of the month ), a backup time and a retention period. When configuring a backup the script also auto-detects cache and junk folders ( caches, `node_modules`, backup-plugin folders, stray logs ) and offers to exclude them.
 
 **Note:** the domains and associated paths will be saved to the `definitions` file, you can change it later if needed. However, note that changing the file doesn't change any running backups.
 
@@ -82,6 +82,9 @@ The `full` and `database` types accept a `--db-driver` knob:
 |--------|--------------------------|-------------|
 | `wpcli` ( default ) | From `wp-config.php` in the site path | Standard WordPress sites |
 | `mysqldump` | From `--db-name` / `--db-user` / `--db-pass` / `--db-host` flags | Non-WordPress databases, or WordPress sites where wp-cli / PHP is unavailable |
+| `wpconfig` | Reads `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_HOST` from `wp-config.php` as text on every run, then dumps with `mysqldump` | WordPress sites whose PHP must not run ( a site another user owns, in user mode ) or fails under the CLI ( a plugin that needs a newer PHP than the CLI's ) |
+
+The `wpconfig` driver never runs the site's PHP. It accepts plain quoted values only; a value PHP would compute ( `getenv()`, a constant, `"$variable"` ) stops the backup with an error instead of being guessed. `DB_HOST` may be `host`, `host:port`, `host:/socket/path` or `[ipv6]:port`. The connection is tested when the backup is created. Dumps use `--no-tablespaces --default-character-set=utf8mb4`.
 
 When the `mysqldump` driver is used, the database credentials are stored base64-encoded ( not encrypted ) inside the generated backup script, which only root can read. At backup time the script writes a private temporary client-options file and calls `mysqldump --defaults-extra-file=...`, keeping credentials out of the dump command's arguments. The temporary file is removed after the dump. Protect any credentials initially supplied through command-line flags from shell history and other local users.
 
@@ -100,6 +103,31 @@ After every successful run, a backup job records the time in `status/<job name>.
 
 **After updating this tool, regenerate your existing backups** ( disable and recreate them in the menu ). Each generated cron script contains its own copy of the code, so a `git pull` alone doesn't change backups that already exist.
 
+### Running without root
+
+Run `bash config.sh` without `sudo` and the tool works in **user mode**: everything belongs to your account and nothing switches to another user. It starts with a check of what your account can do ( required tools, `/var/tmp`, whether `crontab` is available, mysql clients ) and stops before setting anything up if something required is missing.
+
+| | With `sudo` ( root mode ) | Without root ( user mode ) |
+|---|---|---|
+| Site list, logs, jobs | `/var/lib/rclone-automated-backups` | `~/.local/state/rclone-automated-backups` ( or `RCLONE_BACKUP_STATE_DIR` ) |
+| Schedule | `/etc/cron.d/rclone-automated-backups` | your crontab, or a line you add in your hosting panel |
+| Site files are read as | each site's owner | your account |
+| WordPress PHP ( wp-cli ) runs as | each site's owner | your account, only for sites you own |
+| `full`, `database`, `files` | yes | yes |
+| `incremental` ( restic ) | yes | no, root only |
+| rclone config | root's | yours ( the job records its path ) |
+
+**Sites another user owns.** Some hosts give you one account that can read the sites of several other users. The tool will not run such a site's PHP as you, because that would give the site your account's access to every other site. Use `--db-driver wpconfig` for those sites. Picking `wpcli` for them is refused with that advice. Creating a backup also checks that your account can read every file it will archive ( excluded paths aside ).
+
+**Scheduling.** Choose where the schedule runs ( `--scheduler` in headless mode ):
+
+- `crontab` ( default ): the line is added to your crontab and read back. The first time, the tool also adds a temporary every-minute test entry and waits up to 2.5 minutes for cron to run it, so a host that accepts crontabs but never runs them is caught before you rely on it. The result is remembered in `cron-verified`.
+- `manual`: for hosts without `crontab`, or whose panel manages cron. The tool prints the line to add in your panel. In the interactive menu it then asks you to add a temporary test line too, and waits until cron runs it before treating the backup as scheduled ( you can skip that, with a warning ).
+
+A job knows nothing of the shell you created it from, so it records the `PATH` and rclone config file it was verified with and uses them when cron starts it. Every successful run started by the schedule touches `status/<job>.scheduled`. **Manage backups** shows that time as *Last Scheduled Run*, which is how you see that a crontab or panel schedule really runs, or that a host wiped it.
+
+**Restoring without root.** Restored files are written as your account. If the site runs as another user, reset its ownership and permissions afterwards ( many panels have a button for this ). A restore is refused if your account can't write every directory in the destination, so it never stops half-way. Databases of sites you don't own are imported with the login read from `wp-config.php` as text. When a restore to another path needs its URL rewritten and the destination belongs to another user, the tool asks before running WP-CLI ( WordPress core and `wp-config.php` only, no plugins or theme ) as your account. If you decline, it prints the exact `wp search-replace` commands for the site's owner to run.
+
 `mysqldump` is invoked with `--single-transaction --quick --routines --events --triggers`. The `--single-transaction` flag provides a consistent snapshot for InnoDB tables; databases that use MyISAM tables may need `--lock-tables` instead, which can be added by editing the generated script.
 
 ### Non-interactive ( headless ) usage
@@ -116,20 +144,22 @@ sudo bash config.sh \
 |------|----------|-------------|
 | `--domain` | yes | site domain or identifier |
 | `--type` | yes | `full`, `incremental`, `database` or `files` |
-| `--frequency` | yes | `daily`, `weekly` or `monthly` |
+| `--frequency` | yes | `hourly`, `daily`, `weekly` or `monthly` |
 | `--time` | yes | backup time `HH:MM`, in the server's timezone |
 | `--retention` | yes | days to keep: `3`, `7`, `30`, `90` or `180` |
 | `--remote` | yes | rclone remote name |
 | `--location` | yes | backup location on the remote |
 | `--path` | new sites | path; required when the domain is not already saved. Must point at a WordPress install for `full` / `incremental` / `database` with the default `wpcli` driver; can be any directory for `--type files` or for `--db-driver mysqldump` |
 | `--day` | weekly / monthly | weekday ( `monday`..`sunday` ) or month day ( `1`..`28`, or `last` ) |
+| `--every` | hourly | hours between runs: `1`, `2`, `3`, `4`, `6`, `8` or `12`. `--time` is the first run of the day, so `--every 4 --time 02:10` runs at 02:10, 06:10, ... 22:10. A run still waiting for an earlier backup when the next one is due is skipped and reported as failed |
 | `--exclude` | no | comma-separated paths, or `none`; omit to auto-detect cache / junk folders |
 | `--password-file` | incremental | path to a file holding the restic repository password; it must be owned by root and readable only by root ( `chmod 600` ) |
 | `--password` | no | the restic password as an argument, kept for older scripts. Other users on the server can see command arguments while the command runs, so prefer `--password-file` |
-| `--db-driver` | no | `wpcli` ( default ) or `mysqldump`; not valid with `--type files` / `incremental` |
+| `--db-driver` | no | `wpcli` ( default ), `mysqldump` or `wpconfig`; not valid with `--type files` / `incremental` |
+| `--scheduler` | no | user mode only: `crontab` ( default ) or `manual` ( prints the line for your hosting panel ) |
 | `--db-name` | mysqldump | database name |
 | `--db-user` | mysqldump | database user |
-| `--db-pass-file` | mysqldump | path to a file holding the database password, owned by root and readable only by root |
+| `--db-pass-file` | mysqldump | path to a file holding the database password, owned by root and readable only by root ( in user mode: owned by and readable only by you ) |
 | `--db-pass` | no | the database password as an argument, kept for older scripts; prefer `--db-pass-file` |
 | `--db-host` | no | mysqldump host ( default: `localhost` ) |
 | `--php-binary` | no | PHP to run wp-cli with, e.g. `/usr/bin/php8.3`; recommended on servers with several PHP versions |

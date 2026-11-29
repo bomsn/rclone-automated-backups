@@ -2,10 +2,14 @@
 
 # Read live site files under their owner's permissions. Only the private SQL
 # dump and completed archive are handled by the privileged backup process.
+# A job without root cannot switch users; it reads with its own permissions,
+# which is all a non-root job can ever reach.
 run_site_reader() {
     local source="$1" uid; shift
     uid=$(stat -c %u -- "$source") || return 1
     if [ "$uid" = "$(id -u)" ]; then
+        "$@"
+    elif [ "$(id -u)" != 0 ]; then
         "$@"
     else
         (cd / && sudo -u "#$uid" -- "$@")
@@ -21,9 +25,13 @@ create_site_tar() {
         required=$(run_site_reader "$source" du -sb -- "$source" | cut -f1) || return 1
         available=$(df -B1 -- "${output%/*}" | awk 'NR==2 {print $4}') || return 1
         [ "$available" -gt "$((required * 3))" ] || return 1
-        snapshot=$(mktemp -d /var/tmp/rclone-site-snapshot.XXXXXXXXXX) || return 1
-        uid=$(stat -c %u -- "$source") gid=$(stat -c %g -- "$source")
-        chown "$uid:$gid" "$snapshot" || return 1
+        snapshot=$(mktemp -d "${BACKUP_WORK_ROOT:-/var/tmp}/rclone-site-snapshot.XXXXXXXXXX") || return 1
+        # Hand the snapshot to the site owner who reads into it. Without root the
+        # reader is this job itself, which already owns the snapshot.
+        if [ "$(id -u)" = 0 ]; then
+            uid=$(stat -c %u -- "$source") gid=$(stat -c %g -- "$source")
+            chown "$uid:$gid" "$snapshot" || return 1
+        fi
         if ! run_site_reader "$source" cp -a --no-preserve=ownership -- "$source/." "$snapshot/" ||
            ! run_site_reader "$source" tar --transform 's,^\./,,' "$@" -cf - -C "$snapshot" . > "$plain"; then
             result=1

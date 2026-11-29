@@ -2,6 +2,8 @@
 source "$(dirname "${BASH_SOURCE[0]}")/mysql-options.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/metadata.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/wp-runtime.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/wp-config.sh"
 RESTORE_FILES_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/restore-files.py"
 
 capture_restore_identity() {
@@ -20,7 +22,7 @@ restore_archive_files() {
     [ -z "${RESTORE_PRESERVE_WPCONFIG:-}" ] || options+=(--preserve wp-config.php)
     if [ -n "$database_hash" ]; then
         [[ "$database_hash" =~ ^[a-f0-9]{32}$ ]] || return 1
-        RESTORE_SQL_FILE=$(mktemp /var/tmp/rclone-restore-db.XXXXXXXXXX)
+        RESTORE_SQL_FILE=$(mktemp "$(work_directory)"/rclone-restore-db.XXXXXXXXXX)
         chmod 600 "$RESTORE_SQL_FILE"
         python3 "$RESTORE_FILES_HELPER" archive "$RESTORE_TARGET_PATH" --identity "$RESTORE_TARGET_ID" "${options[@]}" --database-hash "$database_hash" < "$archive" 3> "$RESTORE_SQL_FILE"
     else
@@ -70,7 +72,7 @@ wpconfig_db_name() {
     local cfg=$(wpconfig_file "$1")
     [ -z "$cfg" ] && return 0
     # Matches: define( 'DB_NAME', 'value' );  ( any quotes / whitespace )
-    sudo grep -oP "define\(\s*['\"]DB_NAME['\"]\s*,\s*['\"]\K[^'\"]+" "$cfg" 2>/dev/null | head -n1
+    priv grep -oP "define\(\s*['\"]DB_NAME['\"]\s*,\s*['\"]\K[^'\"]+" "$cfg" 2>/dev/null | head -n1
 }
 
 # Read a WP_HOME / WP_SITEURL constant from wp-config.php, if one is hard-coded
@@ -79,7 +81,7 @@ wpconfig_db_name() {
 wpconfig_constant_url() {
     local cfg=$(wpconfig_file "$1")
     [ -z "$cfg" ] && return 0
-    sudo grep -oP "define\(\s*['\"](WP_HOME|WP_SITEURL)['\"]\s*,\s*['\"]\Khttps?://[^'\"]+" "$cfg" 2>/dev/null | head -n1
+    priv grep -oP "define\(\s*['\"](WP_HOME|WP_SITEURL)['\"]\s*,\s*['\"]\Khttps?://[^'\"]+" "$cfg" 2>/dev/null | head -n1
 }
 
 # True only when the argument looks like an http(s) URL. Used to reject wp-cli
@@ -151,7 +153,8 @@ select_restore_destination() {
         RESTORE_MODE="origin"
         RESTORE_TARGET_PATH="$origin_path"
         RESTORE_DB_MODE="origin"
-        capture_restore_identity
+        capture_restore_identity || return 1
+        restore_user_mode_checks "$backup_type"
         return $?
     elif [ "$dest_choice" != "2" ]; then
         echo -e "${RED}Invalid choice.${RESET}"
@@ -201,6 +204,7 @@ select_restore_destination() {
     fi
     RESTORE_TARGET_PATH="$effective_path"
     capture_restore_identity || return 1
+    restore_user_mode_checks "$backup_type" || return 1
 
     local origin_db_name
     origin_db_name=$(resolve_origin_db_name "$origin_path" "$backup_script")
@@ -229,6 +233,12 @@ select_restore_destination() {
         local default_url=""
         local u=$(run_wp_cli_without_site_code option get siteurl --path="$effective_path" --allow-root 2>/dev/null)
         looks_like_http_url "$u" && default_url="$u"
+        # Without root WP-CLI may not run for a site this account doesn't own;
+        # read the stored URL with SQL instead.
+        if [ -z "$default_url" ] && is_user_mode; then
+            u=$(wpconfig_site_url "$effective_path" 2>/dev/null)
+            looks_like_http_url "$u" && default_url="$u"
+        fi
         if [ -z "$default_url" ]; then
             u=$(wpconfig_constant_url "$effective_path")
             looks_like_http_url "$u" && default_url="$u"
@@ -241,6 +251,9 @@ select_restore_destination() {
         # Read the source URL too, so we can refuse a target URL that would point
         # the restored copy back at the live domain. Best-effort ( may be empty ).
         local origin_url=$(run_wp_cli_without_site_code option get siteurl --path="$origin_path" --allow-root 2>/dev/null)
+        if ! looks_like_http_url "$origin_url" && is_user_mode; then
+            origin_url=$(wpconfig_site_url "$origin_path" 2>/dev/null)
+        fi
         looks_like_http_url "$origin_url" || origin_url=""
 
         # Always confirm the URL, pre-filled with the default: Enter accepts it.
@@ -317,6 +330,26 @@ select_restore_destination() {
     return 0
 }
 
+# Without root the restore writes as this account. Refuse a destination it cannot
+# fully write ( a half-written or half-cleared site is worse than no restore ),
+# and say up front that restored files will belong to this account.
+restore_user_mode_checks() {
+    local backup_type="$1" blocked owner
+    is_user_mode || return 0
+    [ "$backup_type" != "database" ] || return 0
+    blocked=$(find "$RESTORE_TARGET_PATH" -type d \( ! -writable -o ! -executable \) -print 2>/dev/null | head -n 5)
+    if [ -n "$blocked" ]; then
+        echo -e "${RED}$(id -un) cannot write every directory under ${RESTORE_TARGET_PATH}, so the restore would stop part-way. For example:${RESET}"
+        printf '  %s\n' "$blocked"
+        echo -e "${YELLOW}Run the restore with sudo, or fix the permissions first.${RESET}"
+        return 1
+    fi
+    owner=$(stat -c %U -- "$RESTORE_TARGET_PATH")
+    if [ "$owner" != "$(id -un)" ]; then
+        echo -e "${YELLOW}Restored files will belong to $(id -un), not ${owner}. If the site runs as ${owner}, reset the site's file ownership and permissions afterwards ( many hosting panels have a button for this ).${RESET}"
+    fi
+}
+
 # Copy the staging wp-config.php aside before a file restore overwrites it. Only
 # does anything when select_restore_destination flagged one for preservation.
 stash_staging_wpconfig() {
@@ -325,8 +358,12 @@ stash_staging_wpconfig() {
     [ ! -f "$RESTORE_PRESERVE_WPCONFIG" ] && return 0
 
     [ -n "${RESTORE_TARGET_ID:-}" ] || capture_restore_identity || return 1
-    RESTORE_WPCONFIG_STASH=$(mktemp /var/tmp/rclone-restore-config.XXXXXXXXXX)
+    RESTORE_WPCONFIG_STASH=$(mktemp "$(work_directory)"/rclone-restore-config.XXXXXXXXXX)
     chmod 600 "$RESTORE_WPCONFIG_STASH"
+    # Without root the file is written back as this account, not the site owner,
+    # so it keeps its original mode ( 0600 would lock the site out of it ).
+    RESTORE_WPCONFIG_MODE=""
+    is_user_mode && RESTORE_WPCONFIG_MODE=$(stat -c %a -- "$RESTORE_PRESERVE_WPCONFIG")
     python3 "$RESTORE_FILES_HELPER" read "$RESTORE_TARGET_PATH" --identity "$RESTORE_TARGET_ID" --name wp-config.php > "$RESTORE_WPCONFIG_STASH"
 }
 
@@ -336,8 +373,24 @@ restore_staging_wpconfig() {
     [ -z "$RESTORE_WPCONFIG_STASH" ] && return 0
     [ ! -f "$RESTORE_WPCONFIG_STASH" ] && return 0
 
-    python3 "$RESTORE_FILES_HELPER" write "$RESTORE_TARGET_PATH" --identity "$RESTORE_TARGET_ID" --name wp-config.php < "$RESTORE_WPCONFIG_STASH" || return 1
-    sudo rm -f "$RESTORE_WPCONFIG_STASH"
+    local -a mode_option=()
+    [ -z "${RESTORE_WPCONFIG_MODE:-}" ] || mode_option=(--mode "$RESTORE_WPCONFIG_MODE")
+    python3 "$RESTORE_FILES_HELPER" write "$RESTORE_TARGET_PATH" --identity "$RESTORE_TARGET_ID" --name wp-config.php "${mode_option[@]}" < "$RESTORE_WPCONFIG_STASH" || return 1
+    priv rm -f "$RESTORE_WPCONFIG_STASH"
+}
+
+# Import <sql> into the database a WordPress site's wp-config.php names. WP-CLI
+# runs as the site's owner where it can ( always with root ). Otherwise, and for
+# jobs on the wp-config.php driver, the login is read from wp-config.php as text
+# and the mysql client imports directly, so the site's PHP never runs.
+restore_import_into_wordpress() {
+    local site_path="$1" sql_file="$2" text_only="${3:-false}" config
+    if [ "$text_only" != true ] && site_php_runs_as_owner "$site_path" && [ "${WP_CLI_AVAILABLE:-true}" != false ]; then
+        run_wp_cli db import - --binary-mode=1 --local-infile=0 --path="${site_path}" --skip-plugins --skip-themes < "$sql_file"
+        return
+    fi
+    config=$(wpconfig_locate "$site_path") || { echo "No wp-config.php was found for ${site_path}." >&2; return 1; }
+    wpconfig_mysql "$config" --binary-mode=1 --local-infile=0 < "$sql_file"
 }
 
 # Import the restored SQL dump into the resolved database. Mirrors the original
@@ -374,16 +427,23 @@ run_restore_db_import() {
         # Rewrite the restored source credentials before importing anything.
         # A failed configuration edit must leave the database untouched.
         if [ -f "$RESTORE_TARGET_PATH/wp-config.php" ]; then
-            run_wp_cli config set DB_NAME "$RESTORE_DB_NAME" --path="$RESTORE_TARGET_PATH" --type=constant --quiet || return 1
-            run_wp_cli config set DB_USER "$RESTORE_DB_USER" --path="$RESTORE_TARGET_PATH" --type=constant --quiet || return 1
-            run_wp_cli config set DB_PASSWORD "$RESTORE_DB_PASS" --path="$RESTORE_TARGET_PATH" --type=constant --quiet || return 1
-            run_wp_cli config set DB_HOST "$RESTORE_DB_HOST" --path="$RESTORE_TARGET_PATH" --type=constant --quiet || return 1
+            # `wp config set` edits wp-config.php as text and never executes it,
+            # so without root it may run as this account for a site it doesn't own.
+            local config_php_as_operator="${ALLOW_SITE_PHP_AS_OPERATOR:-}"
+            is_user_mode && ALLOW_SITE_PHP_AS_OPERATOR=true
+            run_wp_cli config set DB_NAME "$RESTORE_DB_NAME" --path="$RESTORE_TARGET_PATH" --type=constant --quiet &&
+            run_wp_cli config set DB_USER "$RESTORE_DB_USER" --path="$RESTORE_TARGET_PATH" --type=constant --quiet &&
+            run_wp_cli config set DB_PASSWORD "$RESTORE_DB_PASS" --path="$RESTORE_TARGET_PATH" --type=constant --quiet &&
+            run_wp_cli config set DB_HOST "$RESTORE_DB_HOST" --path="$RESTORE_TARGET_PATH" --type=constant --quiet
+            local config_set_status=$?
+            ALLOW_SITE_PHP_AS_OPERATOR="$config_php_as_operator"
+            [ "$config_set_status" -eq 0 ] || return 1
         fi
         local my_cnf
         my_cnf=$(mktemp)
         chmod 600 "$my_cnf"
         mysql_client_options "$RESTORE_DB_USER" "$RESTORE_DB_PASS" "$RESTORE_DB_HOST" >"$my_cnf"
-        if ! sudo mysql --defaults-extra-file="$my_cnf" --binary-mode=1 --local-infile=0 -- "$RESTORE_DB_NAME" <"$sql_file"; then
+        if ! priv mysql --defaults-extra-file="$my_cnf" --binary-mode=1 --local-infile=0 -- "$RESTORE_DB_NAME" <"$sql_file"; then
             rm -f "$my_cnf"
             return 1
         fi
@@ -393,7 +453,7 @@ run_restore_db_import() {
     wpconfig)
         # Import through the target site's own wp-config.php, using the validated
         # selected CLI runtime under the destination's non-root Unix owner.
-        run_wp_cli db import - --binary-mode=1 --local-infile=0 --path="${RESTORE_TARGET_PATH}" --skip-plugins --skip-themes < "$sql_file" || return 1
+        restore_import_into_wordpress "${RESTORE_TARGET_PATH}" "$sql_file" || return 1
         ;;
     origin)
         # Original behaviour: dispatch on the driver baked into the backup script.
@@ -414,13 +474,15 @@ run_restore_db_import() {
             local my_cnf=$(mktemp)
             chmod 600 "$my_cnf"
             mysql_client_options "$backup_db_user" "$backup_db_pass" "$backup_db_host" >"$my_cnf"
-            if ! sudo mysql --defaults-extra-file="$my_cnf" --binary-mode=1 --local-infile=0 -- "$backup_db_name" <"$sql_file"; then
+            if ! priv mysql --defaults-extra-file="$my_cnf" --binary-mode=1 --local-infile=0 -- "$backup_db_name" <"$sql_file"; then
                 rm -f "$my_cnf"
                 return 1
             fi
             rm -f "$my_cnf"
+        elif [ "$backup_db_driver" == "wpconfig" ]; then
+            restore_import_into_wordpress "${RESTORE_TARGET_PATH}" "$sql_file" true || return 1
         else
-            run_wp_cli db import - --binary-mode=1 --local-infile=0 --path="${RESTORE_TARGET_PATH}" --skip-plugins --skip-themes < "$sql_file" || return 1
+            restore_import_into_wordpress "${RESTORE_TARGET_PATH}" "$sql_file" || return 1
         fi
         ;;
     *)
@@ -429,7 +491,7 @@ run_restore_db_import() {
         ;;
     esac
 
-    sudo rm "$sql_file"
+    priv rm "$sql_file"
     RESTORE_SQL_FILE=""
 }
 
@@ -456,7 +518,7 @@ restore_incremental_database_file() {
         echo 'Invalid private database snapshot path.' >&2
         return 1
     fi
-    RESTORE_SQL_FILE=$(mktemp /var/tmp/rclone-restore-db.XXXXXXXXXX)
+    RESTORE_SQL_FILE=$(mktemp "$(work_directory)"/rclone-restore-db.XXXXXXXXXX)
     chmod 600 "$RESTORE_SQL_FILE"
     if ! RESTIC_PASSWORD="$password" sudo --preserve-env=RESTIC_PASSWORD restic -r "$repository" dump "$snapshot" "$dump_path" > "$RESTORE_SQL_FILE"; then
         rm -f "$RESTORE_SQL_FILE"
@@ -541,6 +603,58 @@ restore_percent_encode() {
 # target imported via wp-config; explicit / non-WP restores leave URLs alone.
 # WP-CLI uses the selected CLI binary under the destination's non-root owner.
 maybe_wp_search_replace() {
+    RESTORE_PENDING_STEPS=false
+    if [ "$RESTORE_MODE" != "staging" ] || [ "$RESTORE_DB_MODE" != "wpconfig" ] ||
+       ! is_user_mode || site_php_runs_as_owner "$RESTORE_TARGET_PATH"; then
+        run_wp_search_replace
+        return
+    fi
+    # Without root, WP-CLI for a site this account doesn't own runs that site's
+    # WordPress core and wp-config.php ( not its plugins or theme ) as this
+    # account. That needs the operator's consent; otherwise the exact commands
+    # are printed for the site's owner to run.
+    local answer rc
+    if [ "${WP_CLI_AVAILABLE:-true}" != false ]; then
+        echo ""
+        echo -e "${YELLOW}${RESTORE_TARGET_PATH} belongs to $(stat -c %U -- "$RESTORE_TARGET_PATH"), not $(id -un). Rewriting its URL with WP-CLI runs that site's WordPress core and wp-config.php ( no plugins or theme ) with your account's access.${RESET}"
+        read -p "$(echo -e "${BOLD}${BLUE}Run the URL rewrite as $(id -un) now? (y/n, n prints the commands instead): ${RESET}")" answer
+        if [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]; then
+            ALLOW_SITE_PHP_AS_OPERATOR=true
+            rc=0
+            run_wp_search_replace || rc=$?
+            ALLOW_SITE_PHP_AS_OPERATOR=""
+            return "$rc"
+        fi
+    fi
+    restore_prepare_object_cache || { echo -e "${RED}Could not set aside the restored object-cache drop-in.${RESET}"; return 1; }
+    print_url_rewrite_commands
+}
+
+# The URL rewrite run_wp_search_replace performs, as commands for the site owner.
+print_url_rewrite_commands() {
+    local old new owner
+    [ -n "$RESTORE_URL_NEW" ] || return 0
+    old=$(wpconfig_site_url "$RESTORE_TARGET_PATH" 2>/dev/null) || old=""
+    looks_like_http_url "$old" || old="<the URL the copy shows in Settings > General>"
+    [ "$old" != "$RESTORE_URL_NEW" ] || return 0
+    new="$RESTORE_URL_NEW"
+    owner=$(stat -c %U -- "$RESTORE_TARGET_PATH")
+    RESTORE_PENDING_STEPS=true
+    echo ""
+    echo -e "${RED}${BOLD}Not done yet:${RESET} ${RED}the copy still points at ${old}. Before using it, run these as ${owner} in ${RESTORE_TARGET_PATH}:${RESET}"
+    local -a pairs=("$old" "$new" "${old//\//\\/}" "${new//\//\\/}" "$(restore_percent_encode "$old")" "$(restore_percent_encode "$new")")
+    local i
+    for ((i = 0; i < ${#pairs[@]}; i += 2)); do
+        printf '  wp search-replace %q %q --all-tables-with-prefix --skip-columns=guid --report-changed-only --skip-plugins --skip-themes\n' "${pairs[i]}" "${pairs[i + 1]}"
+    done
+    printf '  wp option update siteurl %q --skip-plugins --skip-themes\n' "$new"
+    printf '  wp option update home %q --skip-plugins --skip-themes\n' "$new"
+    if [ -n "$RESTORE_SOURCE_PATH" ] && [ "$RESTORE_SOURCE_PATH" != "$RESTORE_TARGET_PATH" ]; then
+        printf '  wp search-replace %q %q --all-tables-with-prefix --skip-columns=guid --report-changed-only --skip-plugins --skip-themes\n' "$RESTORE_SOURCE_PATH" "$RESTORE_TARGET_PATH"
+    fi
+}
+
+run_wp_search_replace() {
     if [ "$RESTORE_MODE" != "staging" ]; then
         return 0
     fi
@@ -553,11 +667,11 @@ maybe_wp_search_replace() {
 
     # The freshly imported DB now holds the source's URL — that is the value to
     # search for. A restored object-cache drop-in can still answer with the
-    # destination's earlier URL, which once made a restore skip the rewrite and leave
-    # the copy configured as the live site, so it is flushed ( a private cache ) or
-    # set aside ( any other ) before reading. Only a real URL is trusted ( never a
-    # wp-cli error blob ), and a URL that can't be read stops the restore: treating it
-    # as "nothing to rewrite" once left a copy pointing at its source while the
+    # destination's earlier URL, which would skip the rewrite and leave the copy
+    # configured as the live site, so it is flushed ( a private cache ) or set aside
+    # ( any other ) before reading. Only a real URL is trusted ( never a wp-cli error
+    # blob ), and a URL that can't be read stops the restore: treating it as
+    # "nothing to rewrite" would leave a copy pointing at its source while the
     # restore reported success.
     restore_prepare_object_cache || { echo -e "${RED}Could not set aside the restored object-cache drop-in.${RESET}"; return 1; }
     restore_flush_object_cache

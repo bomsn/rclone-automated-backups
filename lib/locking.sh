@@ -10,8 +10,11 @@ operator_path() {
     esac
 }
 
-# A root cron job must not live below a directory a website user can replace.
+# A cron job must not live below a directory a website user can replace.
 # Walk descriptors rather than validating a pathname and reopening it later.
+# Every ancestor must belong to root or the operator, and the state directory
+# itself to the operator. Run as root that is "root-owned all the way down";
+# without root it admits the usual root-owned /home above the operator's home.
 prepare_operator_directory() {
     python3 - "$1" <<'PY'
 import os,stat,sys
@@ -19,6 +22,7 @@ if not sys.argv[1]:raise ValueError('Choose a dedicated backup state directory')
 path=os.path.abspath(sys.argv[1])
 components=path.split('/')[1:]
 if not components or components==['']:raise ValueError('Choose a dedicated backup state directory')
+euid=os.geteuid()
 current=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
 try:
     for index,component in enumerate(components):
@@ -27,9 +31,12 @@ try:
         child=os.open(component,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=current)
         info=os.fstat(child)
         writable=info.st_mode&0o022
-        if info.st_uid!=os.geteuid() or (writable and (not info.st_mode&stat.S_ISVTX or index==len(components)-1)):
+        last=index==len(components)-1
+        trusted=info.st_uid==euid if last else info.st_uid in (0,euid)
+        if not trusted or (writable and (not info.st_mode&stat.S_ISVTX or last)):
             os.close(child)
-            raise ValueError('Backup state must stay below operator-owned directories; use /var/lib/rclone-automated-backups')
+            if euid==0:raise ValueError('Backup state must stay below operator-owned directories; use /var/lib/rclone-automated-backups')
+            raise ValueError('Backup state must stay below directories owned by root or by you that nobody else can write to; set RCLONE_BACKUP_STATE_DIR to such a directory')
         os.close(current);current=child
 finally:os.close(current)
 PY
@@ -37,11 +44,11 @@ PY
 
 # Print the secret held in a file given instead of a command-line argument, which
 # every local user can read in /proc while the command runs. The file must be a
-# non-empty regular file owned by root that nobody else can read; its first line
-# is the secret.
+# non-empty regular file owned by the operator ( root when run with sudo ) that
+# nobody else can read; its first line is the secret.
 read_secret_file() {
     local path="$1" mode value=""
-    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %u -- "$path")" = 0 ] || return 1
+    [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %u -- "$path")" = "$(id -u)" ] || return 1
     mode=$(stat -c %a -- "$path") || return 1
     (( (8#$mode & 0077) == 0 )) || return 1
     IFS= read -r value < "$path" || [ -n "$value" ] || return 1
