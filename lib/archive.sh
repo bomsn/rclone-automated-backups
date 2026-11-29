@@ -20,11 +20,18 @@ create_site_tar() {
     local output="$1" source="$2" sql="${3:-}"; shift 3
     local plain="$output" snapshot='' uid gid required available result=0
     if ! run_site_reader "$source" tar --warning=no-file-changed --transform 's,^\./,,' "$@" -cf - -C "$source" . > "$plain"; then
-        # Preserve the existing changing-files fallback, but run both the copy
-        # and its reader as the site owner instead of giving root a live tree.
+        # Files that changed while being read fail the first pass, so a private
+        # snapshot of the site is archived instead. Both the copy and its reader
+        # run as the site owner, never giving root a live tree. The failed pass's
+        # archive is removed first: the free-space check must see the disk the
+        # snapshot will actually use.
+        rm -f -- "$plain"
         required=$(run_site_reader "$source" du -sb -- "$source" | cut -f1) || return 1
         available=$(df -B1 -- "${output%/*}" | awk 'NR==2 {print $4}') || return 1
-        [ "$available" -gt "$((required * 3))" ] || return 1
+        if [ "$available" -le "$((required * 3))" ]; then
+            echo "Not enough free space for a consistent snapshot of $source: $((required * 3)) bytes needed, $available available in ${output%/*}." >&2
+            return 1
+        fi
         snapshot=$(mktemp -d "${BACKUP_WORK_ROOT:-/var/tmp}/rclone-site-snapshot.XXXXXXXXXX") || return 1
         # Hand the snapshot to the site owner who reads into it. Without root the
         # reader is this job itself, which already owns the snapshot.
